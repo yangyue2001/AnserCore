@@ -12,13 +12,28 @@ object DifftestModule {
   private val kind = "difftest"
   private val sink = "difftest_probe_push"
   private val extPrefix = "DiffExt"
+  private var enabled = false
+
+  def configure(enable: Boolean): Unit = {
+    enabled = enable
+  }
 
   def apply[T <: DifftestBundle](
       gen: T,
       dontCare: Boolean = false,
       delay: Int = 0
   ): T = {
-    ProbeModule(gen, kind, sink, extPrefix, dontCare, delay)
+    if (enabled) {
+      ProbeModule(gen, kind, sink, extPrefix, dontCare, delay)
+    } else {
+      val probe = Wire(gen)
+      probe := DontCare
+      probe.elements.get("valid").foreach {
+        case valid: Bool => valid := false.B
+        case _ =>
+      }
+      probe
+    }
   }
 
   def collect(cpu: String, outDir: String = "build/generated-src"): Unit = {

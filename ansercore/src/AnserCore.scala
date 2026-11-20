@@ -62,6 +62,7 @@ class AnserCore(
 }
 
 object Main extends App {
+  DifftestModule.configure(args.contains("--difftest"))
   println("Generating the AnserCore hardware design...")
 
   ChiselStage.emitSystemVerilogFile(

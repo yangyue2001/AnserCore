@@ -17,7 +17,7 @@ import difftest.DifftestModule
 class SoC(
   val params: AXI4Params = AXI4Params(addrBits = 56, dataBits = 256),
   val memBase: Long = 0x80000000L,
-  val memBytes: Long = 128L * 1024 * 1024,
+  val memBytes: Long = 256L * 1024 * 1024,
 ) extends Module {
   require(memBytes >= 64 && (memBytes & (memBytes - 1)) == 0, "AXI memory size must be a power of two")
   require((memBase & (memBytes - 1)) == 0, "AXI memory base must be aligned to its size")
@@ -39,6 +39,7 @@ class SoC(
 }
 
 object Main extends App {
+  DifftestModule.configure(args.contains("--difftest"))
   println("Generating the SoC hardware design...")
 
   ChiselStage.emitSystemVerilogFile(

@@ -23,7 +23,13 @@ SIM_COMPILER := "gcc"
 SIM_CXX := "g++"
 SIM_LINK := "g++"
 SIM_AR := "ar"
-SIM_ARGS := ""
+DIFFTEST := env_var_or_default("DIFFTEST", "true")
+DIFFTEST_CHISEL_ARG := if DIFFTEST == "true" { "--difftest" } else { "" }
+DIFFTEST_SIM_ARGS := if DIFFTEST == "true" { "--difftest --difftest-ref=/home/yang/work/ISS/build/librviss_ref.so" } else { "" }
+DIFFTEST_TIMEOUT_ARGS := if DIFFTEST == "true" { "--commit-timeout=1000" } else { "" }
+# Linux at RAM base, ISS ref, difftest, LightSSS, rising-edge waveform,
+# soft MMU, soft backend, fail after 1000 cycles without a commit.
+SIM_ARGS := DIFFTEST_SIM_ARGS + " --lightsss --dump-wave --dump-wave-full --wave-path=" + justfile_directory() + "/out/wave.fst --image=/home/yang/work/ISS/build/linux/artifacts/fw_payload.bin " + DIFFTEST_TIMEOUT_ARGS + " --mmu --ideal"
 # simple or dramsim3. dramsim3 defines EMU_DRAMSIM3.
 DRAM_BACKEND := env_var_or_default("DRAM_BACKEND", "simple")
 
@@ -58,7 +64,7 @@ sv:
     #!/usr/bin/env zsh
     set -euo pipefail
     rm -rf "$PRJ_ROOT/out/verilog"
-    mill -i ansercore.runMain soc.Main
+    mill -i ansercore.runMain soc.Main {{DIFFTEST_CHISEL_ARG}}
     echo "SystemVerilog files are generated."
 
 _compile target: softfloat dramsim3 sv
@@ -148,7 +154,7 @@ _compile target: softfloat dramsim3 sv
 # Build the simulator only. `core-sim` runs the binary produced here.
 compile: (_compile "SoC")
 
-core-sim: compile
+core-sim:
     {{BUILD_DIR}}/bin/ansercore {{SIM_ARGS}}
 
 clean:
