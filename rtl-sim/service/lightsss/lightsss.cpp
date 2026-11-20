@@ -187,7 +187,7 @@ void register_lightsss_options(OptionSet& options) {
   options.add("lightsss-slots", &config.slots,
               "number of checkpoint processes (default 2)");
   options.add("lightsss-interval", &config.interval,
-              "seconds between checkpoints (default 10)");
+              "seconds between checkpoints (default 1)");
 }
 
 std::unique_ptr<SimService> create_lightsss() {

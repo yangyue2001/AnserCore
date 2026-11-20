@@ -45,21 +45,27 @@ const Scalar kScalars[] = {
     {"fcsr", &IsaState::fcsr},
 };
 
-void note(std::vector<std::string>* bad, const char* name, uint64_t dut,
+struct Diff {
+  std::string name;
+  uint64_t dut;
+  uint64_t ref;
+};
+
+void note(std::vector<Diff>* bad, const char* name, uint64_t dut,
           uint64_t ref) {
   if (dut != ref) {
-    bad->push_back(name);
+    bad->push_back(Diff{name, dut, ref});
   }
 }
 
-void note_at(std::vector<std::string>* bad, const char* format, int index,
+void note_at(std::vector<Diff>* bad, const char* format, int index,
              uint64_t dut, uint64_t ref) {
   if (dut == ref) {
     return;
   }
   char name[32];
   std::snprintf(name, sizeof(name), format, index);
-  bad->push_back(name);
+  bad->push_back(Diff{name, dut, ref});
 }
 
 void print_state(const char* title, const IsaState& state) {
@@ -101,7 +107,7 @@ void Difftest::isa_compare(const IsaState& dut) {
   IsaState ref{};
   ref_->regcpy(&ref, DIFFTEST_TO_DUT);
 
-  std::vector<std::string> bad;
+  std::vector<Diff> bad;
   for (int i = 0; i < 32; ++i) {
     note_at(&bad, "x%d", i, dut.gpr[i], ref.gpr[i]);
     note_at(&bad, "f%d", i, dut.fpr[i], ref.fpr[i]);
@@ -115,11 +121,11 @@ void Difftest::isa_compare(const IsaState& dut) {
 
   print_state("ref", ref);
   print_state("dut", dut);
-  std::fprintf(stderr, "difftest mismatch:");
-  for (const std::string& name : bad) {
-    std::fprintf(stderr, " %s", name.c_str());
+  std::fprintf(stderr, "difftest mismatch:\n");
+  for (const Diff& diff : bad) {
+    std::fprintf(stderr, "  %-14s dut=%016" PRIx64 " ref=%016" PRIx64 "\n",
+                 diff.name.c_str(), diff.dut, diff.ref);
   }
-  std::fprintf(stderr, "\n");
   session_fail();
 }
 

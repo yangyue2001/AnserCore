@@ -13,7 +13,7 @@ struct LightsssShare;
 struct LightsssConfig {
   bool enable = false;
   uint32_t slots = 2;
-  uint32_t interval = 10;
+  uint32_t interval = 1;
 };
 
 class LightsssService final : public SimService {
