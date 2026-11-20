@@ -252,7 +252,7 @@ class FTQ extends FTQModule with HasCircularQueuePtrHelper with FTQHelper {
   //lookup
   val lookupBypass = lookupPtr === pushPtr
   val lookupEntry = ftqEntries(lookupPtr.value)
-  val lookupEntryValid = (pushPtr > lookupPtr) && lookupEntry.isLookup
+  val lookupEntryValid = (pushPtr > lookupPtr) && lookupEntry.isLookup && !ftqFlush
   val lookupReq = lookupEntryValid || lookupBypass && s1FetchFire
   val lookupValid = lookupReq
   val ftqLookup = Wire(new FTQLookup)
@@ -262,7 +262,7 @@ class FTQ extends FTQModule with HasCircularQueuePtrHelper with FTQHelper {
   //fetch
   val fetchEntry = ftqEntries(fetchPtr.value)
   val fetchBypass = fetchParallel && lookupBypass
-  val fetchEntryValid = fetchEntry.isFetch
+  val fetchEntryValid = fetchEntry.isFetch && !ftqFlush
   val fetchReq = fetchEntryValid || fetchParallel && lookupReq
   val fetchValid = fetchReq
   val ftqFetch = Wire(new FTQFetch)
@@ -292,13 +292,13 @@ class FTQ extends FTQModule with HasCircularQueuePtrHelper with FTQHelper {
   val predecodeRedirectTarget = Mux(
     predecode.taken,
     predecode.target,
-    nextPC(fromIFU.bits.startPc, predecode.endOffset),
+    nextPC(fromIFU.bits.startPC, predecode.endOffset),
   )
   val redirectCfi = Mux(backendRedirectValid, backendRedirect.cfiAttribute, predecode.cfiAttribute)
   val redirectTarget = Mux(backendRedirectValid, backendRedirect.target, predecodeRedirectTarget)
   val redirectTaken = Mux(backendRedirectValid, backendRedirect.taken, predecode.taken)
-  val redirectStartPC = Mux(backendRedirectValid, backRedirectEntry.fetchBlock.startAddr, fromIFU.bits.startPc)
-  val redirectEndOffset = Mux(backendRedirectValid, backendRedirect.redirectPosition.offset, predecode.endOffset)
+  val redirectStartPC = Mux(backendRedirectValid, backRedirectEntry.fetchBlock.startAddr, fromIFU.bits.startPC) // 需要思考一下
+  val redirectEndOffset = Mux(backendRedirectValid, backendRedirect.redirectPosition.offset, predecode.endOffset) // 没什么问题
 
   val trainBlock = Wire(new FTQFetchBlcokEntry)
   trainBlock := commitEntry.fetchBlock
@@ -342,7 +342,7 @@ class FTQ extends FTQModule with HasCircularQueuePtrHelper with FTQHelper {
   val predResp    = Wire(chiselTypeOf(io.toBackend.predQueryResp))
   predResp.pc     := cfiPC(queryStart, queryOffset, queryRVC)
   predResp.nextPC := nextPC(queryStart, queryOffset)
-  predResp.taken  := queryEntry.fetchBlock.taken
+  predResp.taken  := queryEntry.fetchBlock.taken && queryOffset === queryEntry.fetchBlock.endOffset
   predResp.target := queryEntry.fetchBlock.target
   io.toBackend.predQueryResp := predResp
 }

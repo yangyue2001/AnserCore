@@ -29,12 +29,14 @@ class IBuffer extends IBufferModule with IBufferHelper {
       slotValid: Vec[Bool],
       slotFtq: Vec[FTQPtr],
       slotOff: Vec[UInt],
+      slotExcept: Vec[FrontendExcept.Type],
   ): AssembleResult = {
     val window = NumReadBanks
     require(window == DecodeWidth * 2)
     require(slots.length == window && instEnd.length == window)
     require(isLast.length == window && slotValid.length == window)
     require(slotFtq.length == window && slotOff.length == window)
+    require(slotExcept.length == window)
 
     val result = Wire(new AssembleResult)
     val countWidth = log2Ceil(window + 1)
@@ -68,6 +70,8 @@ class IBuffer extends IBufferModule with IBufferHelper {
       val highLast = choose(pos => isLast(pos + 1))
       val highOffset = choose(pos => slotOff(pos + 1))
       val highFtq = choose(pos => slotFtq(pos + 1))
+      val lowExcept = choose(slotExcept(_))
+      val highExcept = choose(pos => slotExcept(pos + 1))
       // instEnd=1 表示这个 16 位槽是一条指令的结尾。
       // 16 位：低半字自己就是结尾。32 位：低半字不是结尾，紧挨的高半字必须是结尾。
       val isRvc = lowValid && lowEnd
@@ -82,7 +86,12 @@ class IBuffer extends IBufferModule with IBufferHelper {
       // 32 位跨块时结尾在下一块的高半字，PC 由那个块的 startAddr 回退一槽。
       result.packet(instIdx).ftqPtr := Mux(isRvi, highFtq, lowFtq)
       result.packet(instIdx).endOffset := Mux(isRvi, highOffset, lowOffset)
-      result.packet(instIdx).except := FrontendExcept.none
+      // 16 位异常在低半字。32 位跨槽时，高半字上的异常也属于这条指令。
+      result.packet(instIdx).except := Mux(
+        isRvi && !FrontendExcept.isException(lowExcept),
+        highExcept,
+        lowExcept,
+      )
       // 拼不成完整指令就停在 start。后面的指令不再往后看，半截槽本拍也不弹出。
       // 16 位只前进 1 个槽，32 位前进 2 个槽。
       slotCursor(instIdx + 1) := Mux(result.valid(instIdx), start + Mux(isRvc, 1.U, 2.U), start)
@@ -106,6 +115,9 @@ class IBuffer extends IBufferModule with IBufferHelper {
   val enqRowPtr = RegInit(1.U(WriteBankDepth.W))
   val deqBankPtr = RegInit(1.U(NumReadBanks.W))
   val deqRowPtr = RegInit(1.U(ReadBankDepth.W))
+  // 异常不进普通槽。全队只挂一份，指针指到入队时的第一个槽。
+  val exceptEntry = RegInit(0.U.asTypeOf(new IBufferExceptionEntry))
+  val exceptArmed = RegInit(false.B)
   val numEntries = RegInit(0.U(IBufferCountWidth.W))
   val instPacket = Reg(Vec(DecodeWidth, new InstPacket))
   val instPacketValid = RegInit(VecInit.fill(DecodeWidth)(false.B))
@@ -132,6 +144,14 @@ class IBuffer extends IBufferModule with IBufferHelper {
     ibufferReadValid(pos) := numEntries > pos.U
   }
 
+  val exceptStall = FrontendExcept.isException(exceptEntry.except)
+  val exceptLinear = linearOf(exceptEntry.bankPtr, exceptEntry.rowPtr, NumWriteBanks)
+  val bufferSlotExcept = Wire(Vec(NumReadBanks, FrontendExcept()))
+  for (pos <- 0 until NumReadBanks) {
+    val atExcept = exceptArmed && wrapOffset(deqLinear, pos.U) === exceptLinear
+    bufferSlotExcept(pos) := Mux(atExcept, exceptEntry.except, FrontendExcept.none)
+  }
+
   val bufferAsm = assemble(
     VecInit(ibufferRead.map(_.slot)),
     VecInit(ibufferRead.map(_.instEnd)),
@@ -139,6 +159,7 @@ class IBuffer extends IBufferModule with IBufferHelper {
     ibufferReadValid,
     VecInit(ibufferRead.map(_.ftqPtr)),
     VecInit(ibufferRead.map(_.offset)),
+    bufferSlotExcept,
   )
 
   val deqHas = instPacketValid.asUInt.orR
@@ -156,6 +177,7 @@ class IBuffer extends IBufferModule with IBufferHelper {
   val bypassValid = Wire(Vec(NumReadBanks, Bool()))
   val bypassFtq = Wire(Vec(NumReadBanks, new FTQPtr))
   val bypassOff = Wire(Vec(NumReadBanks, UInt(FetchBlockOffsetWidth.W)))
+  val bypassExcept = Wire(Vec(NumReadBanks, FrontendExcept()))
   for (slotIdx <- 0 until NumReadBanks) {
     bypassSlot(slotIdx) := enq.slots(slotIdx)
     bypassEnd(slotIdx) := enq.slotInstEnd(slotIdx)
@@ -163,6 +185,7 @@ class IBuffer extends IBufferModule with IBufferHelper {
     bypassValid(slotIdx) := slotIdx.U <= enq.lastSlotOffset
     bypassFtq(slotIdx) := enq.ftqPtr
     bypassOff(slotIdx) := slotIdx.U
+    bypassExcept(slotIdx) := Mux(slotIdx.U === 0.U, enq.except, FrontendExcept.none)
   }
   val bypassAsm = assemble(
     bypassSlot,
@@ -171,6 +194,7 @@ class IBuffer extends IBufferModule with IBufferHelper {
     bypassValid,
     bypassFtq,
     bypassOff,
+    bypassExcept,
   )
   val wantBypass = ibufferEmpty && deqCanLoad && enqValid
   val bypassPopUsed = Mux(wantBypass, bypassAsm.popCount, 0.U)
@@ -178,7 +202,8 @@ class IBuffer extends IBufferModule with IBufferHelper {
   val storedCount = enqCount - bypassPopUsed
   val freeing = Mux(bufferPopFire, bufferAsm.popCount, 0.U)
   val incoming = Mux(enqValid, storedCount, 0.U)
-  val enqReady = !flush && (IBufferSize.U - numEntries +& freeing) >= incoming
+  // 已经挂着一条异常时不再接收新块，等 flush 清掉。
+  val enqReady = !flush && !exceptStall && (IBufferSize.U - numEntries +& freeing) >= incoming
   val enqFire = enqValid && enqReady
   val loadBypass = wantBypass && enqFire && bypassAsm.popCount =/= 0.U
   io.enq.ready := enqReady
@@ -218,6 +243,17 @@ class IBuffer extends IBufferModule with IBufferHelper {
     NumReadBanks,
     ReadBankDepth,
   )
+
+  when(flush) {
+    exceptEntry := 0.U.asTypeOf(new IBufferExceptionEntry)
+    exceptArmed := false.B
+  }.elsewhen(enqFire && FrontendExcept.isException(enq.except)) {
+    exceptEntry.except := enq.except
+    exceptEntry.bankPtr := enqBankPtr
+    exceptEntry.rowPtr := enqRowPtr
+    // 起始槽被 bypass 直接送走时，缓冲区里没有这一槽，不能再拿指针去配。
+    exceptArmed := bypassPopUsed === 0.U
+  }
 
   when(flush) {
     enqBankPtr := 1.U(NumWriteBanks.W)

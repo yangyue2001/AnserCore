@@ -20,6 +20,7 @@ class TopToFrontendIO extends AnserBundle{
 
 
 class BackendToFrontendIO extends AnserBundle{
+  val fencei = Output(Bool())
   val commit = Valid(new FTQPosition)
   val redirect = Valid(new BackendRedirect)
   val predQuery = Output(new FTQPosition)

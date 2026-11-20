@@ -43,6 +43,7 @@ class Frontend extends FrontendModule {
   io.toBackend.fromFTQ <> ftq.io.toBackend
 
   ifu.io.flush := io.fromBackend.redirect.valid
+  ifu.io.fencei := io.fromBackend.fencei
   ifu.io.fromMMU <> io.fromMMU
   ifu.io.toMMU <> io.toMMU
   ifu.io.toBackend <> io.toBackend.fromIFU

@@ -19,14 +19,17 @@ import difftest.DifftestModule
 class IdealBackendDpi extends ExtModule {
   override def desiredName = "IdealBackendDpi"
 
+  val clock = IO(Input(Clock()))
   val enable = IO(Input(Bool()))
   val pc = IO(Input(UInt(64.W)))
   val inst = IO(Input(UInt(32.W)))
   val page_fault = IO(Input(UInt(8.W)))
   val access_fault = IO(Input(UInt(8.W)))
-  val taken = IO(Output(UInt(8.W)))
+  val taken = IO(Output(Bool()))
   val target = IO(Output(UInt(64.W)))
   val mmio = IO(Output(UInt(8.W)))
+  val flush = IO(Output(Bool()))
+  val fencei = IO(Output(Bool()))
   val gpr = Seq.tabulate(32) { i =>
     IO(Output(UInt(64.W))).suggestName(s"gpr_$i")
   }
@@ -51,14 +54,17 @@ class IdealBackendDpi extends ExtModule {
   private val fprPorts = (0 until 32).map(i => s"output [63:0] fpr_$i")
   private val csrPorts = IdealBackendDpi.csrNames.map(name => s"output [63:0] $name")
   private val ports = Seq(
+    "input clock",
     "input enable",
     "input [63:0] pc",
     "input [31:0] inst",
     "input [7:0] page_fault",
     "input [7:0] access_fault",
-    "output [7:0] taken",
+    "output taken",
     "output [63:0] target",
     "output [7:0] mmio",
+    "output flush",
+    "output fencei",
   ) ++ gprPorts ++ fprPorts ++ csrPorts ++ Seq("output [63:0] arch_pc")
 
   setInline(
@@ -68,50 +74,44 @@ class IdealBackendDpi extends ExtModule {
        |  input int unsigned inst,
        |  input byte unsigned page_fault,
        |  input byte unsigned access_fault,
-       |  output byte unsigned taken,
+       |  output bit taken,
        |  output longint unsigned target,
        |  output longint unsigned gpr[32],
        |  output longint unsigned fpr[32],
        |  output longint unsigned csr[19],
        |  output longint unsigned state_pc,
-       |  output byte unsigned mmio
+       |  output byte unsigned mmio,
+       |  output bit flush,
+       |  output bit fencei
        |);
        |module $desiredName(
        |  ${ports.mkString(",\n  ")}
        |);
-       |  byte unsigned taken_w;
+       |  bit taken_w;
+       |  bit flush_w;
+       |  bit fencei_w;
        |  byte unsigned mmio_w;
        |  longint unsigned target_w;
        |  longint unsigned arch_pc_w;
        |  longint unsigned gpr[32];
        |  longint unsigned fpr[32];
        |  longint unsigned csr[19];
-       |  integer i;
        |
-       |  always @(*) begin
+       |  // The call writes taken_w and the other outputs before it returns.
+       |  always @(posedge clock) begin
        |    if (enable) begin
        |      ideal_backend_inst(
        |        pc, inst, page_fault, access_fault, taken_w, target_w, gpr, fpr,
-       |        csr, arch_pc_w, mmio_w
+       |        csr, arch_pc_w, mmio_w, flush_w, fencei_w
        |      );
-       |    end else begin
-       |      taken_w = 8'h0;
-       |      target_w = 64'h0;
-       |      mmio_w = 8'h0;
-       |      arch_pc_w = 64'h0;
-       |      for (i = 0; i < 32; i = i + 1) begin
-       |        gpr[i] = 64'h0;
-       |        fpr[i] = 64'h0;
-       |      end
-       |      for (i = 0; i < 19; i = i + 1) begin
-       |        csr[i] = 64'h0;
-       |      end
        |    end
        |  end
        |
        |  assign taken = taken_w;
        |  assign target = target_w;
        |  assign mmio = mmio_w;
+       |  assign flush = flush_w;
+       |  assign fencei = fencei_w;
        |  assign arch_pc = arch_pc_w;
        |$gprIndex
        |$fprIndex
@@ -190,7 +190,8 @@ class SoftBackend extends Module with HasAnserParameters {
 
   def bytePc(half: UInt): UInt = {
     val low = Cat(half, 0.U(InstOffsetWidth.W))
-    Cat(0.U((64 - low.getWidth).W), low)
+    val sign = low(low.getWidth - 1)
+    Cat(Fill(64 - low.getWidth, sign), low)
   }
   def privMode(bits: UInt): PrivMode.Type = {
     MuxLookup(bits, PrivMode.mMode)(
@@ -205,38 +206,45 @@ class SoftBackend extends Module with HasAnserParameters {
   val dpi = Module(new IdealBackendDpi)
   val pageFault = commitPacket.except === FrontendExcept.pageFault
   val accessFault = commitPacket.except === FrontendExcept.accessFault
+  dpi.clock := clock
   dpi.enable := commitValid
   dpi.pc := bytePc(pred.pc)
   dpi.inst := commitPacket.inst
   dpi.page_fault := Mux(pageFault, 1.U(8.W), 0.U(8.W))
   dpi.access_fault := Mux(accessFault, 1.U(8.W), 0.U(8.W))
 
-  val sequential = bytePc(pred.nextPC)
-  val predicted = Mux(pred.taken, bytePc(pred.target), sequential)
-  val wrongNext = commitValid && dpi.arch_pc =/= predicted
+  // The DPI call samples this edge. Its result is visible after the edge,
+  // together with the commit that was valid on that edge.
+  val committed = RegNext(commitValid, false.B)
+  val predictedCommit = RegNext(Mux(pred.taken, bytePc(pred.target), bytePc(pred.nextPC))) // 打拍
+  val positionCommit = RegNext(commitFTQPosition) // 查询打拍
+
+
+  val wrongNext = committed && dpi.arch_pc =/= predictedCommit
+  // satp 改变或 FENCE.I 提交时，从实际的下一条 PC 重新取指。
+  val flushNext = committed && dpi.flush
   val redirectNext = Wire(new BackendRedirect)
-  redirectNext.redirectPosition := commitFTQPosition
-  redirectNext.taken := commitValid && dpi.arch_pc =/= sequential
+  redirectNext.redirectPosition := positionCommit
+  redirectNext.taken := committed && dpi.taken
   redirectNext.target := dpi.arch_pc(vaddrWidth - 1, InstOffsetWidth)
   redirectNext.mispredict := wrongNext
   redirectNext.cfiAttribute := 0.U.asTypeOf(new CFIAttribute)
-  // flush clears the instruction valid in this cycle. Sending redirect
-  // combinationally would loop back into commitValid.
-  val redirectValid = RegNext(wrongNext, false.B)
-  val redirect = RegNext(redirectNext)
 
-  io.toFrontend.commit.valid := commitValid
-  io.toFrontend.commit.bits := commitFTQPosition
+  io.toFrontend.commit.valid := committed
+  io.toFrontend.commit.bits := positionCommit
+
+  //s0查询
   io.toFrontend.predQuery := commitFTQPosition
-  io.toFrontend.redirect.valid := redirectValid
-  io.toFrontend.redirect.bits := redirect
+  io.toFrontend.redirect.valid := wrongNext || flushNext
+  io.toFrontend.redirect.bits := redirectNext
+  io.toFrontend.fencei := committed && dpi.fencei
 
   // The instruction already fetched with the old translation. Keep the new
   // privilege and satp for the cycles after this commit.
   val archPriv = RegInit(3.U(2.W))
   val archMstatus = RegInit(0.U(64.W))
   val archSatp = RegInit(0.U(64.W))
-  when(commitValid) {
+  when(committed) {
     archPriv := dpi.csr(IdealBackendDpi.privilege)(1, 0)
     archMstatus := dpi.csr(IdealBackendDpi.mstatus)
     archSatp := dpi.csr(IdealBackendDpi.satp)
@@ -250,9 +258,10 @@ class SoftBackend extends Module with HasAnserParameters {
   io.mmuCtr.pmpCFG.foreach(_ := 0.U)
   io.mmuCtr.pmpAddr.foreach(_ := 0.U)
 
-  // delay would shift valid and the payload together. 0 samples this cycle.
+  // The call's outputs are already the result. Delay only the commit so
+  // the next posedge gives that same instruction to difftest.
   val diff = DifftestModule(new DiffArchCommit)
-  diff.valid := commitValid
+  diff.valid := committed
   diff.commit(0).valid := true.B
   diff.commit(0).skip := dpi.mmio(0)
   diff.xrf.zip(dpi.gpr).foreach { case (dst, src) => dst := src }

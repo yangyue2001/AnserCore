@@ -13,21 +13,15 @@ class ICacheFetch extends ICacheBundle{
   val parallel = Bool()
 }
 
-class ICacheFetchWindow extends ICacheBundle{
-  val crossCacheline = Bool()
-  val bankMask = Vec(2, UInt(DataNumBanks.W))
-  val lineBytes = Vec(2, UInt(FetchByteWidth.W))
-  val lineOff = UInt(OffsetWidth.W)
-  val endOffset = UInt(FetchBlockOffsetWidth.W)
-}
-
 class ICacheFetchResp extends ICacheBundle{
   val ftqPtr = new FTQPtr
   val inst = Vec(FetchBlockNumSlots, UInt((MinInstBytes * 8).W))
   val except = FrontendExcept()
+  val startPC = UInt(pcWidth.W)
 }
 
 class ICacheRefillReq extends ICacheBundle{
+  val id = UInt((log2Ceil(NumMshrs) + 1).W)
   val refillInfo = new ICacheRefillInfo
   val pTag = UInt(tagWidth.W)
   val data = UInt(CachelineBits.W)
@@ -110,17 +104,13 @@ class MshrEntry extends ICacheBundle{
     states(slot) === MSHRState.response
   }
 
-  def slotRefill(slot: Int): Bool = {
-    states(slot) === MSHRState.refill
-  }
-
   def valid: Bool = {
     slotValid(0) || slotValid(1)
   }
 }
 
 object MSHRState extends ChiselEnum{
-  val idle, issue, response, refill = Value
+  val idle, issue, response = Value
 }
 
 class MissDataBuffer extends ICacheBundle {

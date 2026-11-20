@@ -35,4 +35,5 @@ class IBufferReq extends IBufferBundle{
   val slots = Vec(FetchBlockNumSlots, UInt(16.W))
   val slotInstEnd = Vec(FetchBlockNumSlots, Bool()) // 这个slot 是否是一个指令的end
   val lastSlotOffset = UInt(FetchBlockOffsetWidth.W) // fetch Block 内部最后一个slot
+  val except = FrontendExcept()
 }

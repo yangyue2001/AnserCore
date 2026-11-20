@@ -12,6 +12,10 @@ class ICacheWayLookup extends ICacheModule with HasCircularQueuePtrHelper {
     // s2 拿队头。同拍 s0 也要 pop 时，s0 拿下一条。
     val fetchPop = Decoupled(new WayLookupPacket)
     val icacheRefill = Flipped(Valid(new ICacheRefillInfo))
+    // 准备分给 MSHR 的 set/way。队里已经有相同的一对时，这次不能分配。
+    val allocSet = Input(Vec(2, UInt(SetIdxWidth.W)))
+    val allocWay = Input(Vec(2, UInt(numWays.W)))
+    val allocBlock = Output(Vec(2, Bool()))
   }
 
   val io = IO(new WayLookupIO)
@@ -62,15 +66,20 @@ class ICacheWayLookup extends ICacheModule with HasCircularQueuePtrHelper {
   }
 
   //-----------------------refill-----------------------------//
-  // 同 set 同 tag：补上 refill 的 way。同 set 不同 tag：这条 way 已被换掉。
+  // 同 set 同 tag：补上 refill 的 way。同 set 不同 tag：这条 way 已被换掉。 //思考一下 以后可以去掉in flight 的字段了。 然后也不用判断refill 这一拍了
   def withRefill(info: WayLookupEntry): Vec[Bool] = {
     val cacheable = !info.itlbInfo.isNC && !info.itlbInfo.isMMIO
     val line0Set = info.cacheInfo.vSetIdx
     val line1Set = (line0Set + 1.U)(SetIdxWidth - 1, 0)
+    val line0Way = info.cacheInfo.wayMask(0)
+    val line1Way = info.cacheInfo.wayMask(1)
+
+    val refillSet = icacheRefill.setIdx
+    val refillWay = icacheRefill.wayMask
 
     val cacheValid = cacheable && icacheRefillValid
-    val line0Hit = cacheValid && line0Set === icacheRefill.setIdx
-    val line1Hit = cacheValid && info.cacheInfo.crossCacheline && line1Set === icacheRefill.setIdx
+    val line0Hit = cacheValid && (line0Set === icacheRefill.setIdx) && (refillWay & line0Way).orR
+    val line1Hit = cacheValid && info.cacheInfo.crossCacheline && line1Set === icacheRefill.setIdx && (refillWay & line1Way).orR
 
     val out = Wire(Vec(2, Bool()))
     out(0) := info.cacheInfo.inFlying(0) & !line0Hit
@@ -104,4 +113,23 @@ class ICacheWayLookup extends ICacheModule with HasCircularQueuePtrHelper {
   io.lookupPush.ready := pushReady
   io.fetchPop.valid := popValid || pushValid
   io.fetchPop.bits := Mux(empty, pushPacket, popPacket)
+
+  // way 为 0 不会撞上。只看还没被取指取走的项。
+  def waySetCollide(setIdx: UInt, wayMask: UInt): Bool = {
+    entries.zipWithIndex.map { case (entry, idx) =>
+      val valid = occupied(idx)
+      val cacheable = !entry.itlbInfo.isNC && !entry.itlbInfo.isMMIO
+      val line0Set = entry.cacheInfo.vSetIdx
+      val line1Set = (line0Set + 1.U)(SetIdxWidth - 1, 0)
+      val line0 = valid && cacheable && (line0Set === setIdx) &&
+        (entry.cacheInfo.wayMask(0) & wayMask).orR
+      val line1 = valid && cacheable && entry.cacheInfo.crossCacheline &&
+        line1Set === setIdx && (entry.cacheInfo.wayMask(1) & wayMask).orR
+      line0 || line1
+    }.reduce(_ || _)
+  }
+
+  io.allocBlock := VecInit((io.allocSet zip io.allocWay).map { case (setIdx, wayMask) =>
+    waySetCollide(setIdx, wayMask)
+  })
 }

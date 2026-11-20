@@ -20,6 +20,7 @@ import ansercore.frontend.FrontendExcept
 class ICache extends ICacheModule with ICacheHelper with FrontendHelper{
   class ICacheIO extends ICacheBundle{
     val flush = Input(Bool())
+    val predecodeFlush = Input(Bool())
     val fencei = Input(Bool())
     //lookup
     val bpuOverride = Flipped(Valid(new FTQPtr))
@@ -40,6 +41,7 @@ class ICache extends ICacheModule with ICacheHelper with FrontendHelper{
 
 //------------------alias-------------------------------//
   val flush = io.flush
+  val predecodeFlush = io.predecodeFlush
   val lookupValid = io.lookup.valid
   val lookup = io.lookup.bits
   val fetchValid = io.fetch.valid
@@ -48,9 +50,38 @@ class ICache extends ICacheModule with ICacheHelper with FrontendHelper{
   val pmaResp = io.fromMMU.pmaResp
   val itlbResp = io.fromMMU.itlbResp
 
+  val lookupFlush = flush || predecodeFlush
+
 //------------------module-------------------------------//
   val wayLookup = Module(new ICacheWayLookup)
   val mshrUnit = Module(new ICacheMissUnit)
+
+  // drain 继续处理已有 miss。最后一笔 refill 写入 SRAM、释放 MSHR 后才能清 tag。
+  val fenceIdle :: fenceDrain :: fenceFlush :: Nil = Enum(3)
+  val fenceState = RegInit(fenceIdle)
+  val fenceBusy = io.fencei || fenceState =/= fenceIdle
+  val flushing = fenceState === fenceFlush
+  val flushRow = RegInit(0.U(TagSetIdxWidth.W))
+  switch(fenceState) {
+    is(fenceIdle) {
+      when(io.fencei) {
+        flushRow := 0.U
+        fenceState := Mux(mshrUnit.io.empty, fenceFlush, fenceDrain)
+      }
+    }
+    is(fenceDrain) {
+      when(mshrUnit.io.empty) {
+        fenceState := fenceFlush
+      }
+    }
+    is(fenceFlush) {
+      when(flushRow === (numSets / TagNumBanks - 1).U) {
+        fenceState := fenceIdle
+      }.otherwise {
+        flushRow := flushRow + 1.U
+      }
+    }
+  }
 
   //
   val wayLookupPushReady = wayLookup.io.lookupPush.ready
@@ -113,10 +144,11 @@ class ICache extends ICacheModule with ICacheHelper with FrontendHelper{
 
   // refill 优先占 tag 端口。同一 bank 的写还没做完时，不再发起下一拍读。
   // s1 valid 要先于 s0 ready 定义。-Xcheckinit 会拒绝构造函数里的向前引用。
-  val refillS1Bank = Wire(UInt(TagSetIdxWidth.W))
-  val refillS1Valid = RegNext(refillS0Valid, false.B)
-  val refillS0Ready = !refillS1Valid || refillS1Bank =/= refillS0Bank
+  val refillS1Bank = Wire(UInt(TagBankIdxWidth.W))
+  val refillS1Valid = RegInit(false.B)
+  val refillS0Ready = !flushing && (!refillS1Valid || refillS1Bank =/= refillS0Bank)
   val refillS0Fire = refillS0Valid && refillS0Ready
+  refillS1Valid := refillS0Fire
   mshrUnit.io.refill.ready := refillS0Ready
 
   //s1
@@ -142,6 +174,9 @@ class ICache extends ICacheModule with ICacheHelper with FrontendHelper{
   refillToLookup := refillS1Info
   wayLookup.io.icacheRefill.valid := refillS1Valid
   wayLookup.io.icacheRefill.bits := refillToLookup
+  // s1 写 tag，是 refill 最后一拍。id 跟着请求下来，这一拍才放开 MSHR。
+  mshrUnit.io.refillDone.valid := refillS1Valid
+  mshrUnit.io.refillDone.bits := refillS1Req.id
 
 //------------------lookup-------------------------------// 和FTQ lookup 同拍
 //s0
@@ -166,7 +201,7 @@ class ICache extends ICacheModule with ICacheHelper with FrontendHelper{
   val refillWriteBank0 = refillS1Valid && refillS1Bank === s0Bank0
   val refillWriteBank1 = refillS1Valid && refillS1Bank === s0Bank1
 
-  val s0CanGo = !refillReadBank0 && !refillWriteBank0 &&
+  val s0CanGo = !fenceBusy && !refillReadBank0 && !refillWriteBank0 &&
     (!s0Line1 || (!refillReadBank1 && !refillWriteBank1))
   val s0ValidOut = s0Valid && s0CanGo
   val s0Ready = s0CanGo && s1Ready
@@ -178,33 +213,63 @@ class ICache extends ICacheModule with ICacheHelper with FrontendHelper{
   assert(!(s0Fire && (refillReadBank0 || refillWriteBank0 ||
     (s0Line1 && (refillReadBank1 || refillWriteBank1)))), "lookup and refill use the same tag bank")
 
+//for debug
+  val debugLookupS0PC = dontTouch(getVaddr(lookupPC))
+  val debugLookupS0Valid = dontTouch(s0Valid)
+
 //s1
   val s1Valid = RegEnable(s0ValidOut, false.B, s1Ready)
-  s1Ready := !s1Valid || flush || s2Ready
+  s1Ready := !s1Valid || lookupFlush || s2Ready
   val s1BeatVaddr = RegEnable(s0BeatVaddr, s0Fire)
   val s1Line1 = RegEnable(s0Line1, false.B, s0Fire)
 
   val s1Vaddr = getVaddr(s1BeatVaddr)
   val s1Set0 = getSetIndex(s1Vaddr)
   val s1Set1 = (s1Set0 + 1.U)(SetIdxWidth - 1, 0)
+  val s1ValidOut = s1Valid && !lookupFlush
+  val s1Fire = s1ValidOut && s2Ready
   val s1Bank0 = getTagBankIndex(s1Set0)
   val s1Bank1 = getTagBankIndex(s1Set1)
   val s1TagRead = VecInit(icacheTag.map(_.io.rdata))
   val s1Tag0Next = Mux1H(UIntToOH(s1Bank0), s1TagRead)
   val s1Tag1Next = Mux1H(UIntToOH(s1Bank1), s1TagRead)
-  // s1 可能停住。读回的那一拍把 tag 留下，后面 refill 才能占用这块 SRAM。
+
+  def forwardRefillTag(tags: Vec[ICacheTagEntry], setIdx: UInt): Vec[ICacheTagEntry] = {
+    val forwarded = Wire(Vec(numWays, new ICacheTagEntry))
+    for (wayIdx <- 0 until numWays) {
+      forwarded(wayIdx) := Mux(
+        refillS1Valid && refillS1Info.setIdx === setIdx && refillWayOH(wayIdx),
+        refillTag,
+        tags(wayIdx),
+      )
+    }
+    forwarded
+  }
+
+  // 先锁存 SRAM 读结果；本级停顿期间到来的 refill 也要更新这份 tag。
   val s1Capture = RegNext(s0Fire, false.B)
-  val s1Tag0Hold = RegEnable(s1Tag0Next, s1Capture)
-  val s1Tag1Hold = RegEnable(s1Tag1Next, s1Capture)
-  val s1Tag0 = Mux(s1Capture, s1Tag0Next, s1Tag0Hold)
-  val s1Tag1 = Mux(s1Capture, s1Tag1Next, s1Tag1Hold)
+  val s1Tag0Hold = Reg(Vec(numWays, new ICacheTagEntry))
+  val s1Tag1Hold = Reg(Vec(numWays, new ICacheTagEntry))
+  val s1Tag0Base = Mux(s1Capture, s1Tag0Next, s1Tag0Hold)
+  val s1Tag1Base = Mux(s1Capture, s1Tag1Next, s1Tag1Hold)
+  val s1Tag0 = forwardRefillTag(s1Tag0Base, s1Set0)
+  val s1Tag1 = forwardRefillTag(s1Tag1Base, s1Set1)
+  val s1RefillHit0 = refillS1Valid && refillS1Info.setIdx === s1Set0
+  val s1RefillHit1 = refillS1Valid && refillS1Info.setIdx === s1Set1
+  when(s1Capture || (s1ValidOut && !s1Fire && (s1RefillHit0 || (s1Line1 && s1RefillHit1)))) {
+    s1Tag0Hold := s1Tag0
+    s1Tag1Hold := s1Tag1
+  }
   val s1BeatOff = getBeatOffset(s1Vaddr)
   val s1SetBeat = Cat(s1Set0, s1BeatOff)
 
-  val s1ValidOut = s1Valid && !flush
-  val s1Fire =  s1ValidOut && s2Ready
   io.toMMU.itlbReq.valid := s1Fire
   io.toMMU.itlbReq.bits := getVPN(s1Vaddr)
+
+
+//for debug
+  val debugLookupS1PC = dontTouch(getVaddr(s1Vaddr))
+  val debugLookupS1Valid = dontTouch(s1Valid)
 
 //s2
   val s2Valid = RegEnable(s1ValidOut, false.B, s2Ready)
@@ -212,15 +277,24 @@ class ICache extends ICacheModule with ICacheHelper with FrontendHelper{
   val s2PushReady = wayLookup.io.lookupPush.ready
   val s2SetBeat = RegEnable(s1SetBeat, s1Fire)
   val s2Line1 = RegEnable(s1Line1, false.B, s1Fire)
-  // 暂时先不考虑refill tag 替换的问题
-  val s2Tag0 = RegEnable(s1Tag0, s1Fire)
-  val s2Tag1 = RegEnable(s1Tag1, s1Fire)
   val s2Tlb = RegEnable(itlbResp, s1Fire)
 
   val s2Set0 = s2SetBeat(SetIdxWidth + ICacheToL2BeatWidth - 1, ICacheToL2BeatWidth)
   val s2BeatOff = s2SetBeat(ICacheToL2BeatWidth - 1, 0)
   val s2Set1 = (s2Set0 + 1.U)(SetIdxWidth - 1, 0)
-  // 暂时先不考虑 就是tag 替换的问题
+  val s2Tag0Hold = Reg(Vec(numWays, new ICacheTagEntry)) // 阶段寄存器
+  val s2Tag1Hold = Reg(Vec(numWays, new ICacheTagEntry)) // 阶段寄存器
+  val s2Tag0 = forwardRefillTag(s2Tag0Hold, s2Set0)
+  val s2Tag1 = forwardRefillTag(s2Tag1Hold, s2Set1)
+  val s2RefillHit0 = refillS1Valid && refillS1Info.setIdx === s2Set0
+  val s2RefillHit1 = refillS1Valid && refillS1Info.setIdx === s2Set1
+  when(s1Fire) {
+    s2Tag0Hold := s1Tag0
+    s2Tag1Hold := s1Tag1
+  }.elsewhen(s2Valid && !s2Ready && (s2RefillHit0 || (s2Line1 && s2RefillHit1))) {
+    s2Tag0Hold := s2Tag0
+    s2Tag1Hold := s2Tag1
+  }
 
   val s2Paddr = Cat(s2Tlb.ppn, beatPageOffset(s2Set0, s2BeatOff))
   // 有别名时 tag 是整段 PPN。否则 set 已经落在页内，tag 从 set 上面开始。
@@ -231,7 +305,7 @@ class ICache extends ICacheModule with ICacheHelper with FrontendHelper{
   }
   val s2Way0 = VecInit(s2Tag0.map(entry => entry.valid && entry.tag === s2PTag)).asUInt // 命中tag
   val s2Way1 = VecInit(s2Tag1.map(entry => entry.valid && entry.tag === s2PTag)).asUInt // 命中tag
-  // s2 停住时 tag 还是进来那拍的。refill 正在写这个 set，就用新 tag 改写比较结果。// 这里需要思考一下
+  // refill 写到对应 set/way 时，比较直接看到旁路的新 tag。
   def victimWay(setIdx: UInt, valids: UInt): UInt = {
     val empty = (~valids)(numWays - 1, 0)
     Mux(empty.orR, LowPriorityOH(empty), replaceWayOH(setIdx))
@@ -249,29 +323,44 @@ class ICache extends ICacheModule with ICacheHelper with FrontendHelper{
   mshrUnit.io.hazardSet(1) := s2Set1
   mshrUnit.io.hazardWay(0) := s2Way0
   mshrUnit.io.hazardWay(1) :=  s2Way1
+  mshrUnit.io.lineSet(0) := s2Set0
+  mshrUnit.io.lineSet(1) := s2Set1
+  mshrUnit.io.lineTag := s2PTag
   // 命中的 way 已经挂在忙的 MSHR 上，这条 line 马上被换掉，不能当 hit。
   // todo
   val s2HitCollide0 = mshrUnit.io.hazardCollide(0)
   val s2HitCollide1 = mshrUnit.io.hazardCollide(1)
-  val s2Miss0 = (!s2Way0.orR  || s2HitCollide0)
-  val s2Miss1 = s2Line1 && (!s2Way1.orR || s2HitCollide1)
+  // 同一条 cacheline 已经在 MSHR 里，不再算 miss，way 用它正在填的那一路。
+  val s2LineHit0 = mshrUnit.io.lineHit(0)
+  val s2LineHit1 = s2Line1 && mshrUnit.io.lineHit(1)
+  val s2Miss0 = (!s2Way0.orR || s2HitCollide0) && !s2LineHit0
+  val s2Miss1 = s2Line1 && (!s2Way1.orR || s2HitCollide1) && !s2LineHit1
   val s2Miss = !s2Fault && pmaResp.cacheable && (s2Miss0 || s2Miss1)
+  val s2WayMask0 = Mux(s2LineHit0, mshrUnit.io.lineWay(0), Mux(s2Miss0, s2Victim0, s2Way0))
+  val s2WayMask1 = Mux(s2LineHit1, mshrUnit.io.lineWay(1), Mux(s2Miss1, s2Victim1, s2Way1))
 
 
-  val mshrCanGo = !s2Miss || mshrUnit.io.lookupReq.ready
+  wayLookup.io.allocSet(0) := s2Set0
+  wayLookup.io.allocSet(1) := s2Set1
+  wayLookup.io.allocWay(0) := s2Victim0
+  wayLookup.io.allocWay(1) := s2Victim1
+  // hit 被 hazard 改成 miss 之后才会来申请。wayLookup 里已有这对 set/way 就不分配。
+  val s2WayBlocked = (s2Miss0 && wayLookup.io.allocBlock(0)) ||
+    (s2Miss1 && wayLookup.io.allocBlock(1))
+  val mshrCanGo = !s2Miss || (mshrUnit.io.lookupReq.ready && !s2WayBlocked)
   val wayLookupCanGo = s2PushReady
   val tlbCanGo = s2Tlb.hit
 
   val s2Go = tlbCanGo && wayLookupCanGo && mshrCanGo
-  s2Ready := !s2Valid || s2Go || flush
+  s2Ready := !s2Valid || s2Go || lookupFlush
 
-  val s2Fire = s2Valid && !flush && s2Go
+  val s2Fire = s2Valid && !lookupFlush && s2Go
 
 
   val s2MultiHit = PopCount(s2Way0) > 1.U || (s2Line1 && PopCount(s2Way1) > 1.U)
-  assert(!(s2Valid && !flush && s2Tlb.hit && s2MultiHit), "lookup line hits more than one way")
+  assert(!(s2Valid && !lookupFlush && s2Tlb.hit && s2MultiHit), "lookup line hits more than one way")
 
-  val mshrReqValid = s2Valid && tlbCanGo && wayLookupCanGo && s2Miss && !flush
+  val mshrReqValid = s2Valid && tlbCanGo && wayLookupCanGo && s2Miss && !s2WayBlocked && !lookupFlush
   mshrUnit.io.lookupReq.valid := mshrReqValid
   mshrUnit.io.lookupReq.bits.setIdx := Mux(s2Miss0, s2Set0, s2Set1)
   mshrUnit.io.lookupReq.bits.wayMask(0) := Mux(s2Miss0,s2Victim0, s2Victim1)
@@ -284,15 +373,22 @@ class ICache extends ICacheModule with ICacheHelper with FrontendHelper{
   s2WayLookup.itlbInfo.isMMIO := !pmaResp.memory
   s2WayLookup.cacheInfo.vSetIdx := s2Set0
   s2WayLookup.cacheInfo.crossCacheline := s2Line1
-  s2WayLookup.cacheInfo.inFlying(0) := s2Miss0
-  s2WayLookup.cacheInfo.inFlying(1) := s2Miss1
-  s2WayLookup.cacheInfo.wayMask(0) := Mux(s2Miss0, s2Victim0, s2Way0)
-  s2WayLookup.cacheInfo.wayMask(1) := Mux(s2Miss1, s2Victim1, s2Way1)
-  wayLookup.io.flush := flush
-  val wayLookupPushValid = s2Valid && tlbCanGo && mshrCanGo && !flush
+  // 行还在 MSHR 里时数据没进 SRAM，取指要继续等。
+  s2WayLookup.cacheInfo.inFlying(0) := s2Miss0 || s2LineHit0
+  s2WayLookup.cacheInfo.inFlying(1) := s2Miss1 || s2LineHit1
+  s2WayLookup.cacheInfo.wayMask(0) := s2WayMask0
+  s2WayLookup.cacheInfo.wayMask(1) := s2WayMask1
+  wayLookup.io.flush := lookupFlush
+  val wayLookupPushValid = s2Valid && tlbCanGo && mshrCanGo && !lookupFlush
   wayLookup.io.lookupPush.valid := wayLookupPushValid
   wayLookup.io.lookupPush.bits.wayLookupInfo := s2WayLookup
   wayLookup.io.lookupPush.bits.exceptInfo := Mux(s2Tlb.pageFault, FrontendExcept.pageFault, Mux(s2AccessFault, FrontendExcept.accessFault, FrontendExcept.none))
+
+
+//for debug
+  val debugLookupS2PC = dontTouch(RegEnable(debugLookupS1PC, s1Fire))
+  val debugLookupS2Valid = dontTouch(s2Valid)
+
 
 //------------------sram---------------------------------//
   icacheTag.zipWithIndex.foreach { case (bank, bankIdx) =>
@@ -303,18 +399,19 @@ class ICache extends ICacheModule with ICacheHelper with FrontendHelper{
     val wdata = VecInit((0 until numWays).map { wayIdx =>
       Mux(refillWayOH(wayIdx), refillTag, bank.io.rdata(wayIdx))
     })
-    bank.io.en := writeThis || readRefill || readLookup0 || readLookup1
-    bank.io.wen := writeThis
+    bank.io.en := flushing || writeThis || readRefill || readLookup0 || readLookup1
+    bank.io.wen := flushing || writeThis
     bank.io.addr := Mux1H(Seq(
+      flushing -> flushRow,
       writeThis -> refillS1Idx,
       readRefill -> refillS0Idx,
       readLookup0 -> s0Idx0,
       readLookup1 -> s0Idx1,
     ))
-    bank.io.wdata := wdata
+    bank.io.wdata := Mux(flushing, 0.U.asTypeOf(wdata), wdata)
 
     assert(
-      PopCount(Seq(writeThis, readRefill, readLookup0, readLookup1)) <= 1.U,
+      PopCount(Seq(flushing, writeThis, readRefill, readLookup0, readLookup1)) <= 1.U,
       s"Bank $bankIdx conflict: writeThis, readRefill, readLookup0, readLookup1 must be one-hot"
     )
   }
@@ -352,6 +449,8 @@ class ICache extends ICacheModule with ICacheHelper with FrontendHelper{
   val fetchS2Ready = Wire(Bool())
 
 //s0
+  val fetchS0Valid = fetchValid
+  val fetchS0Parallel = fetch.parallel
   val fetchS0Vaddr = getVaddr(fetch.fetchPC)
   val fetchS0LineOffset = fetchS0Vaddr(OffsetWidth - 1, 0)
   val fetchS0CrossPage = isCrossPage(fetch.fetchPC) // 保留
@@ -405,19 +504,29 @@ class ICache extends ICacheModule with ICacheHelper with FrontendHelper{
   }
 
 
-
-  val fetchS0Conflict = refillS1Valid && VecInit((0 until DataNumBanks).map { bankIdx =>
+  val fetchS0CacheConflict = refillS1Valid && VecInit((0 until DataNumBanks).map { bankIdx =>
     fetchS0BankEn(bankIdx) && (fetchS0BankWay(bankIdx) & refillWayOH).orR
   }).asUInt.orR
-  val fetchS0CanGo = !fetch.parallel && wayLookupPopValid && (
-    wayLookupIsException || (wayLookupCacheable && !fetchS0Inflight && !fetchS0Conflict)
-  )
-  val fetchS0Fire = io.fetch.fire
-  io.fetch.ready := fetchS0CanGo && fetchS1Ready
+  val fetchS0CacheCanGO = !fetchS0CacheConflict
 
+  // 异常和非 cacheable 不用等 refill。cacheable 要等 inFlying 落下。
+  val fetchS0EntryReady = wayLookupIsException || !(wayLookupCacheable && fetchS0Inflight)
+  val fetchS0WayLookupCanGO = !fenceBusy && (fetch.parallel || wayLookupPopValid && fetchS0EntryReady)
+  val fetchS0CanGo = fetchS0WayLookupCanGO && fetchS0CacheCanGO
+
+  val fetchS0ValidOut = fetchS0Valid && fetchS0CanGo
+  io.fetch.ready := fetchS0CanGo && fetchS1Ready
+  val fetchS0Fire = fetchS0ValidOut && fetchS1Ready
+
+  // 写口冲突由下面的 SRAM 仲裁让给 refill，读请求本身不等 cacheCanGO。
+  val fetchS0CacheRead = fetchS0Valid && fetchS0WayLookupCanGO && fetchS1Ready
+  // 项还不能消费，或者这一拍数据口会被 refill 占用，都不能弹出。
+  val fetchS0WayLookupPopReady = !fenceBusy && fetchS0Valid && !fetchS0Parallel &&
+    fetchS0EntryReady && fetchS0CacheCanGO && fetchS1Ready
+  //做了一个读写仲裁
   icacheData.zipWithIndex.foreach { case (bank, bankIdx) =>
     val refillData = refillS1Req.data((bankIdx + 1) * DataWidth - 1, bankIdx * DataWidth)
-    val readEn = fetchS0Fire && fetchS0BankEn(bankIdx)
+    val readEn = fetchS0CacheRead && fetchS0BankEn(bankIdx)
     val readWay = fetchS0BankWay(bankIdx)
     val readAddr = fetchS0BankAddr(bankIdx)
     bank.zipWithIndex.foreach { case (way, wayIdx) =>
@@ -427,19 +536,25 @@ class ICache extends ICacheModule with ICacheHelper with FrontendHelper{
       way.io.wen := write
       way.io.addr := Mux(write, refillS1Info.setIdx, readAddr)
       way.io.wdata.data := refillData
-      assert(!(write && read), "fetch read and refill write hit the same data SRAM")
     }
   }
+//for debug
+  val debugFetchS0PC = dontTouch(getVaddr(fetch.fetchPC))
+  val debugFetchS0Valid = dontTouch(fetchS0Valid)
+
 
 //s1  bank
-  val fetchS1Valid = RegEnable(fetchS0Fire, false.B, fetchS1Ready)
-  fetchS1Ready := !fetchS1Valid || flush || fetchS2Ready
+  val fetchS1Valid = RegEnable(fetchS0ValidOut, false.B, fetchS1Ready)
+  val fetchS1Flush = flush || predecodeFlush
+  fetchS1Ready := !fetchS1Valid || fetchS1Flush || fetchS2Ready
+  val fetchS1PC = RegEnable(fetch.fetchPC,fetchS0Fire)
   val fetchS1Ftq = RegEnable(fetch.ftqPtr, fetchS0Fire)
   val fetchS1Except = RegEnable(wayLookupExceptInfo, fetchS0Fire)
   val fetchS1ByteInBank = RegEnable(fetchS0ByteInBank, fetchS0Fire)
   val fetchS1SlotEn = RegEnable(fetchS0SlotEn, fetchS0Fire)
-  val fetchS1SlotBank = RegEnable(fetchS0SlotBank, fetchS0Fire)
+  val fetchS1SlotBank = RegEnable(fetchS0SlotBank, fetchS0Fire) // 思考一下
   val fetchS1SlotWay = RegEnable(fetchS0SlotWay, fetchS0Fire)
+//读出的指令
   val fetchS1Rdata = VecInit(icacheData.map { bank =>
     VecInit(bank.map(_.io.rdata.data))
   })
@@ -450,11 +565,17 @@ class ICache extends ICacheModule with ICacheHelper with FrontendHelper{
       fetchS1Piece(slotIdx)(wayIdx) := Mux(fetchS1SlotEn(slotIdx), bankData(wayIdx), 0.U(DataWidth.W))
     }
   }
-  val fetchS1Fire = fetchS1Valid && fetchS2Ready && !flush
+  val fetchS1Fire = fetchS1Valid && fetchS2Ready && !fetchS1Flush
+
+  //for debug
+  val debugFetchS1PC= dontTouch(RegEnable(debugFetchS0PC, fetchS0Fire))
+  val debugFetchS1Valid = dontTouch(fetchS1Valid)
+
 
 //s2  way
   val fetchS2Valid = RegEnable(fetchS1Fire, false.B, fetchS2Ready)
   val fetchS2Ftq = RegEnable(fetchS1Ftq, fetchS1Fire)
+  val fetchS2PC = RegEnable(fetchS1PC, fetchS1Fire)
   val fetchS2Except = RegEnable(fetchS1Except, fetchS1Fire)
   val fetchS2ByteInBank = RegEnable(fetchS1ByteInBank, fetchS1Fire)
   val fetchS2SlotWay = RegEnable(fetchS1SlotWay, fetchS1Fire)
@@ -476,14 +597,19 @@ class ICache extends ICacheModule with ICacheHelper with FrontendHelper{
     fetchS2Inst(slotIdx) := fetchS2Window(slotIdx * 16 + 15, slotIdx * 16)
   }
 
+  val debugFetchS2PC= dontTouch(RegEnable(debugFetchS1PC, fetchS1Fire))
+  val debugFetchS2Valid = dontTouch(fetchS2Valid)
+
 //output
-  wayLookup.io.fetchPop.ready := fetchS0Fire
+//暂时只考虑串行
+  wayLookup.io.fetchPop.ready := fetchS0WayLookupPopReady
   io.fetchS0Fire := fetchS0Fire
   io.fetchS1Fire := fetchS1Fire
   io.fetchResp.valid := fetchS2Valid && !flush
   io.fetchResp.bits.ftqPtr := fetchS2Ftq
   io.fetchResp.bits.inst := fetchS2Inst
   io.fetchResp.bits.except := fetchS2Except
+  io.fetchResp.bits.startPC := fetchS2PC
 
   io.memReq.valid := mshrUnit.io.memReq.valid
   io.memReq.bits := mshrUnit.io.memReq.bits

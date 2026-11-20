@@ -19,15 +19,23 @@ class ICacheMemResp extends ICacheBundle {
 
 class ICacheMissUnit extends ICacheModule with ICacheHelper {
   class ICacheMissUnitIO extends ICacheBundle {
+    val empty = Output(Bool())
     val lookupReq = Flipped(Decoupled(new ICacheMissReq))
     val memReq = Decoupled(new ICacheMemReq)
     val memResp = Flipped(Decoupled(new ICacheMemResp))
     val refill = Decoupled(new ICacheRefillReq)
+    // refill 最后一拍。id 跟着流水线下来，这一拍才离开 response。
+    val refillDone = Input(Valid(UInt((log2Ceil(NumMshrs) + 1).W)))
     // 两行分开查。wayMask 是一位热，为 0 不会撞上。
     // collide 表示某个忙槽的 set 相同且 way 有重叠。
     val hazardSet = Input(Vec(2, UInt(SetIdxWidth.W)))
     val hazardWay = Input(Vec(2, UInt(numWays.W)))
     val hazardCollide = Output(Vec(2, Bool()))
+    // 同一条 cacheline：set 含别名，pTag 也要相同。命中表示这行已经在 MSHR 里。
+    val lineSet = Input(Vec(2, UInt(SetIdxWidth.W)))
+    val lineTag = Input(UInt(tagWidth.W))
+    val lineHit = Output(Vec(2, Bool()))
+    val lineWay = Output(Vec(2, UInt(numWays.W)))
   }
 
   // 物理 beat 地址。跨行不会跨页，line1 的 pTag 与 line0 相同，只把 vSetIdx 加 1。
@@ -71,6 +79,7 @@ class ICacheMissUnit extends ICacheModule with ICacheHelper {
   // 已有 entry 能接住就是融合：忙槽已经在取，空槽补上等待。接不住才分配。
   // 两条都接不住时共用一个新 entry，slot1 是下一条 line。
   val freeU = VecInit(mshrs.map(!_.valid)).asUInt
+  io.empty := freeU.andR
   val canAllocate = freeU.orR
   val firstFree = PriorityEncoder(freeU)
 
@@ -135,6 +144,22 @@ class ICacheMissUnit extends ICacheModule with ICacheHelper {
   val lookupFill0 = lookupLine0Valid && lookupMatch0.fill
   val lookupFill1 = lookupLine1Valid && lookupMatch1.fill
   val lookupNeedEntry = lookupMiss0 || lookupMiss1
+  // set 含别名。pTag 相同才是同一条物理 cacheline，忙槽已经在取它。
+  def lineInFlight(reqSet: UInt, reqTag: UInt): (Bool, UInt) = {
+    val hit = Wire(Vec(NumMshrs, Bool()))
+    val hitWay = Wire(Vec(NumMshrs, UInt(numWays.W)))
+    mshrs.zipWithIndex.foreach { case (entry, i) =>
+      val alive = entry.valid
+      val at0 = alive && entry.slotValid(0) && entry.vSetIdx === reqSet && entry.pTag === reqTag
+      val at1 = alive && entry.slotValid(1) && nextSet(entry.vSetIdx) === reqSet && entryTag1(i) === reqTag
+      hit(i) := at0 || at1
+      hitWay(i) := Mux(at0, entry.refillWay(0), entry.refillWay(1))
+    }
+    val hitU = hit.asUInt
+    assert(PopCount(hitU) <= 1.U, "hitU must be all-zero or one-hot")
+    (hitU.orR, Mux1H(hitU, hitWay))
+  }
+
   // 只比 set 和 way。忙槽已经占了这对 set/way 时，这次 lookup 不能再进来。
   def waySetCollide(setIdx: UInt, wayMask: UInt): Bool = {
     mshrs.map { entry =>
@@ -185,12 +210,14 @@ class ICacheMissUnit extends ICacheModule with ICacheHelper {
     val idx = i.U(MshrIdxWidth.W)
     val allocThis = lookupAlloc && lookupAllocIdx === idx
     val issueThis = io.memReq.fire && issueIdx === idx
-    val refillThis = refillFire && buf.idx === idx
+    val doneId = io.refillDone.bits
+    val doneIdx = doneId(MshrIdxWidth - 1, 0)
+    val doneLine = doneId(MshrIdxWidth)
+    val doneThis = io.refillDone.valid && doneIdx === idx
 
     val fillEN = Wire(Vec(2, Bool()))
     val issueEN = Wire(Vec(2, Bool()))
-    val responseEN = Wire(Vec(2, Bool()))
-    val refillEN = Wire(Vec(2, Bool()))
+    val doneEN = Wire(Vec(2, Bool()))
     val hit0 = lookupMatch0.hitOH(idx)
     val hit1 = lookupMatch1.hitOH(idx)
     val lookupFill0This = lookupFill0 && hit0
@@ -206,10 +233,8 @@ class ICacheMissUnit extends ICacheModule with ICacheHelper {
     )
     issueEN(0) := issueThis && issueLine === 0.U
     issueEN(1) := issueThis && issueLine === 1.U
-    responseEN(0) := respLast && respIdx === idx && !respLine
-    responseEN(1) := respLast && respIdx === idx && respLine
-    refillEN(0) := refillThis && !buf.line
-    refillEN(1) := refillThis && buf.line
+    doneEN(0) := doneThis && !doneLine
+    doneEN(1) := doneThis && doneLine
 
     val states = entry.states
     val nextState = Wire(Vec(2, MSHRState()))
@@ -244,12 +269,7 @@ class ICacheMissUnit extends ICacheModule with ICacheHelper {
         }
       }
       is(MSHRState.response){
-        when(responseEN(0)){
-          nextState(0) := MSHRState.refill
-        }
-      }
-      is(MSHRState.refill){
-        when(refillEN(0)){
+        when(doneEN(0)){
           nextState(0) := MSHRState.idle
         }
       }
@@ -267,12 +287,7 @@ class ICacheMissUnit extends ICacheModule with ICacheHelper {
         }
       }
       is(MSHRState.response){
-        when(responseEN(1)){
-          nextState(1) := MSHRState.refill
-        }
-      }
-      is(MSHRState.refill){
-        when(refillEN(1)){
+        when(doneEN(1)){
           nextState(1) := MSHRState.idle
         }
       }
@@ -307,6 +322,10 @@ class ICacheMissUnit extends ICacheModule with ICacheHelper {
     waySetCollide(setIdx, wayMask)
   })
 
+  val lineMatch = io.lineSet.map(lineInFlight(_, io.lineTag))
+  io.lineHit := VecInit(lineMatch.map(_._1))
+  io.lineWay := VecInit(lineMatch.map(_._2))
+
   io.lookupReq.ready := lookupReady
   io.memReq.valid := issueValid
   io.memReq.bits.id := issueId
@@ -315,6 +334,7 @@ class ICacheMissUnit extends ICacheModule with ICacheHelper {
   io.memResp.ready := !buf.refill && (!secondBeat || memResp.id === Cat(buf.line, buf.idx))
 
   io.refill.valid := buf.refill
+  io.refill.bits.id := Cat(buf.line, buf.idx)
   io.refill.bits.refillInfo.setIdx := refillSet
   io.refill.bits.refillInfo.wayMask := refillWay
   io.refill.bits.pTag := refillTag

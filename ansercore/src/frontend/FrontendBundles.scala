@@ -30,7 +30,7 @@ class FTQToIFUIO extends FrontendBundle{
 
 class IFUToFTQIO  extends FrontendBundle {
   val ftqPtr = new FTQPtr
-  val startPc = UInt(pcWidth.W)
+  val startPC = UInt(pcWidth.W)
   val preDecodeInfo = new PredecodeInfo
 }
 
