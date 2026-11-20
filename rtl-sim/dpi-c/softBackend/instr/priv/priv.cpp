@@ -1,7 +1,7 @@
 #include "dpi-c/softBackend/exec.h"
 
 ExecResult exec_wfi(ExecContext* ctx) {
-  // No interrupt is delivered, so WFI does not wait.
+  // Model WFI as a hint. Interrupts are sampled at the next step boundary.
   if (ctx->hart->priv == 0 ||
       (ctx->hart->priv != 3 && (ctx->hart->csr.mstatus & kMstatusTw) != 0)) {
     return exec_fault(kExcIllegal, ctx->inst);
@@ -40,7 +40,11 @@ ExecResult exec_sfence_vma(ExecContext* ctx) {
   return {};
 }
 
-ExecResult exec_fence_i(ExecContext*) { return {}; }
+ExecResult exec_fence_i(ExecContext*) {
+  ExecResult result;
+  result.fencei = true;
+  return result;
+}
 
 ExecResult exec_ecall(ExecContext* ctx) {
   uint64_t cause = kExcEcallM;
@@ -84,9 +88,9 @@ ExecResult exec_mret(ExecContext* ctx) {
   return result;
 }
 
-ExecResult exec_csrrw(ExecContext* ctx) { return ideal_csr(ctx, 0, false); }
-ExecResult exec_csrrs(ExecContext* ctx) { return ideal_csr(ctx, 1, false); }
-ExecResult exec_csrrc(ExecContext* ctx) { return ideal_csr(ctx, 2, false); }
-ExecResult exec_csrrwi(ExecContext* ctx) { return ideal_csr(ctx, 0, true); }
-ExecResult exec_csrrsi(ExecContext* ctx) { return ideal_csr(ctx, 1, true); }
-ExecResult exec_csrrci(ExecContext* ctx) { return ideal_csr(ctx, 2, true); }
+ExecResult exec_csrrw(ExecContext* ctx) { return ideal_csr(ctx, CsrOp::Write, false); }
+ExecResult exec_csrrs(ExecContext* ctx) { return ideal_csr(ctx, CsrOp::Set, false); }
+ExecResult exec_csrrc(ExecContext* ctx) { return ideal_csr(ctx, CsrOp::Clear, false); }
+ExecResult exec_csrrwi(ExecContext* ctx) { return ideal_csr(ctx, CsrOp::Write, true); }
+ExecResult exec_csrrsi(ExecContext* ctx) { return ideal_csr(ctx, CsrOp::Set, true); }
+ExecResult exec_csrrci(ExecContext* ctx) { return ideal_csr(ctx, CsrOp::Clear, true); }

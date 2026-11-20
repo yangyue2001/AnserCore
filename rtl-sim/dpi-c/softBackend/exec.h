@@ -19,13 +19,19 @@ struct Fpr {
   const uint64_t& operator[](unsigned i) const { return v[i]; }
 
   uint64_t v[32];
-  uint64_t fcsr;
 };
 
-// Architectural CSRs and PMP. time follows ideal_mtime(). stimecmp is
-// stored and does not raise an interrupt. CLINT mtime is that same counter.
-// PLIC is a plain read/write window and does not raise one.
+constexpr unsigned kFlagsMask = 0x1f;
+constexpr unsigned kRoundingShift = 5;
+constexpr unsigned kRoundingMask = 7;
+
+// Architectural CSRs and PMP. mip stores the software-writable pending bits.
+// menvcfg, senvcfg, and stimecmp are absent, matching the reference.
 struct Csr {
+  uint64_t fflags;
+  uint64_t frm;
+  uint64_t fcsr() const { return (frm << kRoundingShift) | fflags; }
+
   uint64_t mstatus;
   uint64_t medeleg;
   uint64_t mideleg;
@@ -38,19 +44,15 @@ struct Csr {
   uint64_t mtval;
   uint64_t mcounteren;
   uint64_t mcountinhibit;
-  uint64_t menvcfg;
   uint64_t mcycle;
   uint64_t minstret;
   uint64_t stvec;
   uint64_t scounteren;
-  uint64_t senvcfg;
   uint64_t sscratch;
   uint64_t sepc;
   uint64_t scause;
   uint64_t stval;
   uint64_t satp;
-  uint64_t stimecmp;
-  uint64_t time;
   uint64_t pmpaddr[16];
   uint8_t pmpcfg[16];
 };
@@ -66,6 +68,8 @@ struct IdealHart {
   Gpr gpr{};
   Fpr fpr{};
   Csr csr{};
+  uint64_t device_mip = 0;
+  uint64_t mip() const { return csr.mip | device_mip; }
   uint64_t pc = 0;
   unsigned char priv = 3;
   Reservation lr{};
@@ -85,6 +89,9 @@ constexpr uint64_t kExcEcallM = 11;
 constexpr uint64_t kExcInstPage = 12;
 constexpr uint64_t kExcLoadPage = 13;
 constexpr uint64_t kExcStorePage = 15;
+
+constexpr uint64_t kInterrupt = 1ull << 63;
+enum Irq : unsigned { kSsi = 1, kMsi = 3, kSti = 5, kMti = 7, kSei = 9, kMei = 11 };
 
 constexpr uint64_t kMstatusSie = 1ull << 1;
 constexpr uint64_t kMstatusMie = 1ull << 3;
@@ -126,6 +133,7 @@ struct ExecResult {
   bool taken = false;
   uint64_t target = 0;
   bool mmio = false;
+  bool fencei = false;
 };
 
 inline ExecResult exec_fault(uint64_t cause, uint64_t tval) {
@@ -174,24 +182,27 @@ inline void ideal_gpr_write(IdealHart* hart, uint8_t rd, uint64_t value) {
 // Writes epc, cause, tval, and privilege. Returns the handler pc.
 uint64_t ideal_raise(IdealHart* hart, uint64_t cause, uint64_t tval);
 void ideal_fix_sd(IdealHart* hart);
+// Counts a retired instruction. Traps do not retire. mcountinhibit bit 0
+// stops mcycle and bit 2 stops minstret.
+void ideal_retire_counters(IdealHart* hart);
 
-// CSR ops. op 0 writes, 1 sets, 2 clears. imm selects the 5-bit zimm.
-ExecResult ideal_csr(ExecContext* ctx, int op, bool imm);
-
-// Retired instructions advance this once. CSR time and CLINT mtime read it.
-uint64_t ideal_mtime();
-void ideal_mtime_tick();
-void ideal_mtime_write(uint64_t value);
+enum class CsrOp { Write, Set, Clear };
+void csr_init(IdealHart& hart);
+ExecResult ideal_csr(ExecContext* ctx, CsrOp op, bool imm);
 
 // Raw instruction at pc. A compressed encoding is returned in the low 16 bits.
-bool ideal_fetch_inst(const IdealHart* hart, uint64_t pc, uint32_t* inst);
+ExecResult ideal_fetch_inst(const IdealHart* hart, uint64_t pc, uint32_t* inst);
 
-// Data access. mmu_req translates the address. The physical address then
-// hits UART, the CLINT/PLIC windows, or RAM through memory_read and
-// memory_write. A fault does not write the destination or memory.
+// Data access translates and checks PMP before touching RAM or a device.
 ExecResult ideal_load_data(ExecContext* ctx, uint64_t addr, unsigned size,
                            uint64_t* value);
 ExecResult ideal_store_data(ExecContext* ctx, uint64_t addr, unsigned size,
                             uint64_t value);
+
+// Atomics resolve a RAM address before either half of a read-modify-write.
+ExecResult ideal_atomic_address(const IdealHart& hart, uint64_t addr, unsigned size,
+                                bool store, uint64_t* pa);
+uint64_t ideal_read_ram(uint64_t pa, unsigned size);
+void ideal_write_ram(uint64_t pa, unsigned size, uint64_t data);
 
 #endif

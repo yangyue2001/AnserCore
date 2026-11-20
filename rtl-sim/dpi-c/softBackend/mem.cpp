@@ -1,276 +1,148 @@
 #include "dpi-c/softBackend/exec.h"
 
-#include <cstdint>
-#include <cstdio>
-#include <unordered_map>
+#include <algorithm>
+
+#include "dpi-c/softMMU/mmu.h"
+#include "dpi-c/soft_clint/clint_dpi.h"
+#include "dpi-c/soft_plic/plic_dpi.h"
+#include "dpi-c/soft_uart/uart_dpi.h"
+#include "service/memory/memory.h"
 
 namespace {
 
-constexpr uint64_t kRamBase = 0x80000000ull;
-constexpr uint64_t kUartBase = 0x10000000ull;
-constexpr uint64_t kUartBytes = 0x100ull;
-constexpr uint64_t kClintBase = 0x02000000ull;
-constexpr uint64_t kClintBytes = 0x10000ull;
-constexpr uint64_t kPlicBase = 0x0c000000ull;
-constexpr uint64_t kPlicBytes = 0x4000000ull;
+constexpr uint64_t kRamBase = 0x80000000;
+constexpr uint64_t kRamBytes = 256ull * 1024 * 1024;  // SoC memory window.
+constexpr uint64_t kClintBase = 0x02000000;
+constexpr uint64_t kPlicBase = 0x0c000000;
+constexpr uint64_t kUartBase = 0x10000000;
 
-uint8_t uart_lcr = 0;
-uint8_t uart_ier = 0;
-// Bytes written to CLINT or PLIC. mtime is not stored here.
-std::unordered_map<uint64_t, uint8_t> mmio_bytes;
-constexpr uint64_t kMtimeAddr = kClintBase + 0xbff8ull;
-
-uint64_t mtime = 0;
-
-uint64_t mmio_load(uint64_t addr, unsigned size) {
-  uint64_t value = 0;
-  for (unsigned i = 0; i < size; i++) {
-    auto found = mmio_bytes.find(addr + i);
-    if (found != mmio_bytes.end()) {
-      value |= static_cast<uint64_t>(found->second) << (8u * i);
-    }
+MmuResp translate(const IdealHart& hart, uint64_t addr, unsigned bytes,
+                  AccessType kind) {
+  MmuReq req{};
+  req.priv = hart.priv;
+  req.mpp = (hart.csr.mstatus & kMstatusMpp) >> 11;
+  req.mprv = (hart.csr.mstatus & kMstatusMprv) != 0;
+  req.sum = (hart.csr.mstatus & kMstatusSum) != 0;
+  req.mxr = (hart.csr.mstatus & kMstatusMxr) != 0;
+  req.kind = static_cast<uint8_t>(kind);
+  req.satp = hart.csr.satp;
+  req.vaddr = addr;
+  for (unsigned i = 0; i < 8; ++i) {
+    req.pmpcfg0 |= uint64_t{hart.csr.pmpcfg[i]} << (8 * i);
+    req.pmpcfg2 |= uint64_t{hart.csr.pmpcfg[i + 8]} << (8 * i);
   }
-  return value;
+  std::copy_n(hart.csr.pmpaddr, 16, req.pmpaddr);
+  const Mmu mmu;
+  MmuResp phys = mmu.translate(req);
+  if (phys.page_fault || phys.access_fault) return phys;
+  const uint64_t cfg[] = {req.pmpcfg0, req.pmpcfg2};
+  phys.access_fault = !mmu.check_pmp(req.priv, req.mpp, req.mprv, req.kind,
+                                     phys.paddr, bytes, cfg, req.pmpaddr);
+  return phys;
 }
 
-void mmio_store(uint64_t addr, unsigned size, uint64_t value) {
-  for (unsigned i = 0; i < size; i++) {
-    mmio_bytes[addr + i] = static_cast<uint8_t>(value >> (8u * i));
-  }
-}
-
-extern "C" uint64_t memory_read(uint64_t offset);
-extern "C" void memory_write(uint64_t offset, uint64_t data,
-                             unsigned char strobe);
-extern "C" void mmu_req(uint8_t priv, uint8_t mpp, uint8_t mprv, uint8_t sum,
-                        uint8_t mxr, uint8_t kind, uint64_t satp, uint64_t vaddr,
-                        uint64_t pmpcfg0, uint64_t pmpcfg2, uint64_t pmpaddr0,
-                        uint64_t pmpaddr1, uint64_t pmpaddr2, uint64_t pmpaddr3,
-                        uint64_t pmpaddr4, uint64_t pmpaddr5, uint64_t pmpaddr6,
-                        uint64_t pmpaddr7, uint64_t pmpaddr8, uint64_t pmpaddr9,
-                        uint64_t pmpaddr10, uint64_t pmpaddr11,
-                        uint64_t pmpaddr12, uint64_t pmpaddr13,
-                        uint64_t pmpaddr14, uint64_t pmpaddr15,
-                        uint8_t* page_fault, uint8_t* access_fault,
-                        uint64_t* paddr);
-
-bool translate(const IdealHart* hart, uint64_t addr, uint8_t kind, uint64_t* pa,
-               bool* page_fault, bool* access_fault) {
-  *page_fault = false;
-  *access_fault = false;
-  *pa = 0;
-  uint64_t cfg0 = 0;
-  uint64_t cfg2 = 0;
-  for (unsigned i = 0; i < 8; i++) {
-    cfg0 |= static_cast<uint64_t>(hart->csr.pmpcfg[i]) << (8u * i);
-    cfg2 |= static_cast<uint64_t>(hart->csr.pmpcfg[8u + i]) << (8u * i);
-  }
-  uint8_t page = 0;
-  uint8_t access = 0;
-  uint64_t translated = 0;
-  const uint64_t* pmp = hart->csr.pmpaddr;
-  mmu_req(hart->priv, static_cast<uint8_t>((hart->csr.mstatus >> 11) & 3u),
-          (hart->csr.mstatus & kMstatusMprv) != 0 ? 1 : 0,
-          (hart->csr.mstatus & kMstatusSum) != 0 ? 1 : 0,
-          (hart->csr.mstatus & kMstatusMxr) != 0 ? 1 : 0, kind,
-          hart->csr.satp, addr, cfg0, cfg2, pmp[0], pmp[1], pmp[2], pmp[3],
-          pmp[4], pmp[5], pmp[6], pmp[7], pmp[8], pmp[9], pmp[10], pmp[11],
-          pmp[12], pmp[13], pmp[14], pmp[15], &page, &access, &translated);
-  if (page != 0) {
-    *page_fault = true;
-    return false;
-  }
-  if (access != 0) {
-    *access_fault = true;
-    return false;
-  }
-  *pa = translated;
-  return true;
-}
-
-bool uart_access(uint64_t addr, unsigned size, bool store, uint64_t* data,
-                 ExecResult* result) {
-  if (addr < kUartBase || addr >= kUartBase + kUartBytes) {
-    return false;
-  }
-  result->mmio = true;
-  if (size != 1 || (addr & (static_cast<uint64_t>(size) - 1ull)) != 0) {
-    *result = exec_fault(store ? kExcStoreMisaligned : kExcLoadMisaligned, addr);
-    result->mmio = true;
-    return true;
-  }
-  uint64_t offset = addr - kUartBase;
-  if (offset >= 8) {
-    *result = exec_fault(store ? kExcStoreAccess : kExcLoadAccess, addr);
-    result->mmio = true;
-    return true;
-  }
-  if (store) {
-    uint8_t byte = static_cast<uint8_t>(*data);
-    if (offset == 0 && (uart_lcr & 0x80u) == 0) {
-      std::fputc(byte, stdout);
-      std::fflush(stdout);
-    } else if (offset == 1) {
-      uart_ier = static_cast<uint8_t>(byte & 0x0fu);
-    } else if (offset == 3) {
-      uart_lcr = byte;
-    }
-    return true;
-  }
-  if (offset == 1) {
-    *data = uart_ier;
-  } else if (offset == 2) {
-    *data = 0x01;
-  } else if (offset == 3) {
-    *data = uart_lcr;
-  } else if (offset == 5) {
-    *data = 0x60;
+bool device_access(uint64_t addr, unsigned bytes, bool store, uint64_t* data) {
+  // Each device decodes its own window and holes. Select the closest base.
+  unsigned long long value = 0;
+  bool ok;
+  if (addr >= kUartBase) {
+    const auto offset = addr - kUartBase;
+    ok = store ? uart_write(offset, bytes, *data) : uart_read(offset, bytes, &value);
+  } else if (addr >= kPlicBase) {
+    const auto offset = addr - kPlicBase;
+    ok = store ? plic_write(offset, bytes, *data) : plic_read(offset, bytes, &value);
+  } else if (addr >= kClintBase) {
+    const auto offset = addr - kClintBase;
+    ok = store ? clint_write(offset, bytes, *data) : clint_read(offset, bytes, &value);
   } else {
-    *data = 0;
-  }
-  return true;
-}
-
-// The 8-byte mtime at 0x200bff8. 4-byte accesses hit the low or high half.
-bool mtime_access(uint64_t addr, unsigned size, bool store, uint64_t* data) {
-  if (size == 0 || addr < kMtimeAddr || addr + size > kMtimeAddr + 8) {
     return false;
   }
-  unsigned shift = static_cast<unsigned>(addr - kMtimeAddr) * 8u;
-  uint64_t mask =
-      size == 8 ? ~uint64_t{0} : (uint64_t{1} << (size * 8u)) - 1ull;
-  if (store) {
-    uint64_t wide = mask << shift;
-    mtime = (mtime & ~wide) | ((*data & mask) << shift);
-  } else {
-    *data = (mtime >> shift) & mask;
-  }
-  return true;
+  if (ok && !store) *data = value;
+  return ok;
 }
 
-bool device_window(uint64_t addr, unsigned size, bool store, uint64_t* data,
-                   ExecResult* result) {
-  bool clint = addr >= kClintBase && addr < kClintBase + kClintBytes;
-  bool plic = addr >= kPlicBase && addr < kPlicBase + kPlicBytes;
-  if (!clint && !plic) {
-    return false;
-  }
-  uint64_t base = clint ? kClintBase : kPlicBase;
-  uint64_t bytes = clint ? kClintBytes : kPlicBytes;
-  result->mmio = true;
-  if ((addr & (static_cast<uint64_t>(size) - 1ull)) != 0) {
-    *result = exec_fault(store ? kExcStoreMisaligned : kExcLoadMisaligned, addr);
-    result->mmio = true;
-    return true;
-  }
-  if (addr - base > bytes - size) {
-    *result = exec_fault(store ? kExcStoreAccess : kExcLoadAccess, addr);
-    result->mmio = true;
-    return true;
-  }
-  if (clint && mtime_access(addr, size, store, data)) {
-    return true;
-  }
-  if (store) {
-    mmio_store(addr, size, *data);
-  } else {
-    *data = mmio_load(addr, size);
-  }
-  return true;
+bool in_ram(uint64_t addr, unsigned bytes) {
+  return addr >= kRamBase && addr - kRamBase <= kRamBytes - bytes;
 }
 
-bool ram_access(uint64_t addr, unsigned size, bool store, uint64_t* data) {
-  if (addr < kRamBase) {
-    return false;
+ExecResult data_address(const IdealHart& hart, uint64_t addr, unsigned size,
+                        bool store, uint64_t* pa) {
+  const uint64_t cause = store ? kExcStoreAccess : kExcLoadAccess;
+  if (size != 1 && size != 2 && size != 4 && size != 8) return exec_fault(cause, addr);
+  if (addr & (size - 1)) {
+    return exec_fault(store ? kExcStoreMisaligned : kExcLoadMisaligned, addr);
   }
-  uint64_t offset = addr - kRamBase;
-  uint64_t aligned = offset & ~7ull;
-  unsigned shift = static_cast<unsigned>(addr & 7u) * 8u;
-  if (!store) {
-    uint64_t word = memory_read(aligned);
-    uint64_t mask = size == 8 ? ~0ull : (1ull << (size * 8)) - 1ull;
-    *data = (word >> shift) & mask;
-    return true;
-  }
-  unsigned char strobe =
-      static_cast<unsigned char>(((1u << size) - 1u) << (addr & 7u));
-  memory_write(aligned, *data << shift, strobe);
-  return true;
+  const auto kind = store ? AccessType::kStore : AccessType::kLoad;
+  const auto phys = translate(hart, addr, size, kind);
+  if (phys.page_fault) return exec_fault(store ? kExcStorePage : kExcLoadPage, addr);
+  if (phys.access_fault) return exec_fault(cause, addr);
+
+  *pa = phys.paddr;
+  return {};
 }
 
 ExecResult access(ExecContext* ctx, uint64_t addr, unsigned size, bool store,
                   uint64_t* data) {
-  if (size != 1 && size != 2 && size != 4 && size != 8) {
-    return exec_fault(store ? kExcStoreAccess : kExcLoadAccess, addr);
-  }
-  if ((addr & (static_cast<uint64_t>(size) - 1ull)) != 0) {
-    return exec_fault(store ? kExcStoreMisaligned : kExcLoadMisaligned, addr);
-  }
   uint64_t pa = 0;
-  bool page = false;
-  bool access_fault = false;
-  if (!translate(ctx->hart, addr, store ? 2 : 1, &pa, &page, &access_fault)) {
-    if (page) {
-      return exec_fault(store ? kExcStorePage : kExcLoadPage, addr);
+  ExecResult result = data_address(*ctx->hart, addr, size, store, &pa);
+  if (result.fault) return result;
+  if (in_ram(pa, size)) {
+    if (store) ideal_write_ram(pa, size, *data);
+    else *data = ideal_read_ram(pa, size);
+  } else {
+    if (!device_access(pa, size, store, data)) {
+      return exec_fault(store ? kExcStoreAccess : kExcLoadAccess, addr);
     }
-    return exec_fault(store ? kExcStoreAccess : kExcLoadAccess, addr);
+    result.mmio = true;
   }
-  ExecResult result{};
-  if (uart_access(pa, size, store, data, &result) ||
-      device_window(pa, size, store, data, &result)) {
-    if (!result.fault && store) {
-      ctx->hart->lr.valid = false;
-    }
-    return result;
-  }
-  if (!ram_access(pa, size, store, data)) {
-    return exec_fault(store ? kExcStoreAccess : kExcLoadAccess, addr);
-  }
-  if (store) {
-    ctx->hart->lr.valid = false;
-  }
-  return {};
+  if (store) ctx->hart->lr.valid = false;
+  return result;
 }
 
-bool read_half(const IdealHart* hart, uint64_t addr, uint16_t* data) {
-  uint64_t pa = 0;
-  bool page = false;
-  bool access_fault = false;
-  if (!translate(hart, addr, 0, &pa, &page, &access_fault)) {
-    return false;
+ExecResult read_half(const IdealHart* hart, uint64_t addr, uint64_t* data) {
+  const auto phys = translate(*hart, addr, 2, AccessType::kFetch);
+  if (phys.page_fault) return exec_fault(kExcInstPage, addr);
+  if (phys.access_fault || !in_ram(phys.paddr, 2)) {
+    return exec_fault(kExcInstAccess, addr);
   }
-  uint64_t value = 0;
-  if (!ram_access(pa, 2, false, &value)) {
-    return false;
-  }
-  *data = static_cast<uint16_t>(value);
-  return true;
+  *data = ideal_read_ram(phys.paddr, 2);
+  return {};
 }
 
 }  // namespace
 
-bool ideal_fetch_inst(const IdealHart* hart, uint64_t pc, uint32_t* inst) {
-  uint16_t lo = 0;
-  if (!read_half(hart, pc, &lo)) {
-    return false;
-  }
-  if ((lo & 0x3u) != 0x3u) {
-    *inst = lo;
-    return true;
-  }
-  uint16_t hi = 0;
-  if (!read_half(hart, pc + 2, &hi)) {
-    return false;
-  }
-  *inst = static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
-  return true;
+uint64_t ideal_read_ram(uint64_t pa, unsigned size) {
+  const uint64_t word = current_memory()->read_word((pa - kRamBase) & ~7ull);
+  const uint64_t mask = size == 8 ? ~0ull : (1ull << (size * 8)) - 1;
+  return (word >> ((pa & 7) * 8)) & mask;
 }
 
-uint64_t ideal_mtime() { return mtime; }
+void ideal_write_ram(uint64_t pa, unsigned size, uint64_t data) {
+  const unsigned lane = pa & 7;
+  const auto strobe = static_cast<unsigned char>(((1u << size) - 1) << lane);
+  current_memory()->write_word((pa - kRamBase) & ~7ull, data << (lane * 8), strobe);
+}
 
-void ideal_mtime_tick() { mtime += 1; }
+ExecResult ideal_atomic_address(const IdealHart& hart, uint64_t addr, unsigned size,
+                                bool store, uint64_t* pa) {
+  ExecResult result = data_address(hart, addr, size, store, pa);
+  if (result.fault) return result;
+  if (!in_ram(*pa, size)) return exec_fault(store ? kExcStoreAccess : kExcLoadAccess, addr);
+  return {};
+}
 
-void ideal_mtime_write(uint64_t value) { mtime = value; }
+ExecResult ideal_fetch_inst(const IdealHart* hart, uint64_t pc, uint32_t* inst) {
+  uint64_t lo = 0;
+  ExecResult result = read_half(hart, pc, &lo);
+  if (result.fault) return result;
+  *inst = static_cast<uint32_t>(lo);
+  if ((lo & 3) == 3) {
+    uint64_t hi = 0;
+    result = read_half(hart, pc + 2, &hi);
+    *inst |= static_cast<uint32_t>(hi << 16);
+  }
+  return result;
+}
 
 ExecResult ideal_load_data(ExecContext* ctx, uint64_t addr, unsigned size,
                            uint64_t* value) {

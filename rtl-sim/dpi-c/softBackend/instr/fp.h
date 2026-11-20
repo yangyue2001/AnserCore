@@ -22,7 +22,7 @@ inline void fp_dirty(IdealHart* hart) {
 inline bool fp_round(ExecContext* ctx) {
   unsigned rm = ctx->operands.rm;
   if (rm == 7) {
-    rm = static_cast<unsigned>((ctx->hart->fpr.fcsr >> 5) & 7u);
+    rm = static_cast<unsigned>(ctx->hart->csr.frm);
   }
   if (rm > 4) {
     return false;
@@ -36,9 +36,9 @@ inline void fp_begin() { softfloat_exceptionFlags = 0; }
 
 inline void fp_finish(ExecContext* ctx, bool writes_fpr) {
   uint_fast8_t flags =
-      static_cast<uint_fast8_t>(softfloat_exceptionFlags & 0x1fu);
+      static_cast<uint_fast8_t>(softfloat_exceptionFlags & kFlagsMask);
   if (flags != 0) {
-    ctx->hart->fpr.fcsr |= flags;
+    ctx->hart->csr.fflags |= flags;
     fp_dirty(ctx->hart);
   }
   if (writes_fpr) {

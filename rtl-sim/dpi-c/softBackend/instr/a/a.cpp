@@ -27,10 +27,10 @@ ExecResult amo(ExecContext* ctx, unsigned size, int op) {
   uint64_t addr = ideal_gpr_read(ctx->hart, ctx->operands.rs1);
   uint64_t src = ideal_gpr_read(ctx->hart, ctx->operands.rs2) & mask_len(size);
   ctx->hart->lr.valid = false;
-  uint64_t loaded = 0;
-  ExecResult fault = ideal_load_data(ctx, addr, size, &loaded);
+  uint64_t pa = 0;
+  ExecResult fault = ideal_atomic_address(*ctx->hart, addr, size, true, &pa);
   if (fault.fault) return fault;
-  loaded &= mask_len(size);
+  uint64_t loaded = ideal_read_ram(pa, size);
   int64_t signed_old = static_cast<int64_t>(sext_len(loaded, size));
   int64_t signed_src = static_cast<int64_t>(sext_len(src, size));
   uint64_t result = 0;
@@ -65,43 +65,31 @@ ExecResult amo(ExecContext* ctx, unsigned size, int op) {
     default:
       return exec_fault(kExcIllegal, ctx->inst);
   }
-  bool saw_mmio = fault.mmio;
-  fault = ideal_store_data(ctx, addr, size, result & mask_len(size));
-  fault.mmio = fault.mmio || saw_mmio;
-  if (fault.fault) return fault;
+  ideal_write_ram(pa, size, result & mask_len(size));
   ideal_gpr_write(ctx->hart, ctx->operands.rd, sext_len(loaded, size));
   return fault;
 }
 
 ExecResult lr(ExecContext* ctx, unsigned size) {
   uint64_t addr = ideal_gpr_read(ctx->hart, ctx->operands.rs1);
-  uint64_t loaded = 0;
-  ExecResult fault = ideal_load_data(ctx, addr, size, &loaded);
+  uint64_t pa = 0;
+  ExecResult fault = ideal_atomic_address(*ctx->hart, addr, size, false, &pa);
   if (fault.fault) return fault;
-  reserve(ctx->hart, addr, size);
+  uint64_t loaded = ideal_read_ram(pa, size);
+  reserve(ctx->hart, pa, size);
   ideal_gpr_write(ctx->hart, ctx->operands.rd, sext_len(loaded, size));
   return fault;
 }
 
 ExecResult sc(ExecContext* ctx, unsigned size) {
   uint64_t addr = ideal_gpr_read(ctx->hart, ctx->operands.rs1);
-  bool hit = reserved(ctx->hart, addr, size);
+  uint64_t pa = 0;
+  ExecResult fault = ideal_atomic_address(*ctx->hart, addr, size, true, &pa);
+  bool hit = !fault.fault && reserved(ctx->hart, pa, size);
   ctx->hart->lr.valid = false;
-  if (!hit) {
-    uint64_t ignored = 0;
-    ExecResult fault = ideal_load_data(ctx, addr, size, &ignored);
-    if (fault.fault) {
-      return fault;
-    }
-    ideal_gpr_write(ctx->hart, ctx->operands.rd, 1);
-    return fault;
-  }
-  ExecResult fault = ideal_store_data(
-      ctx, addr, size, ideal_gpr_read(ctx->hart, ctx->operands.rs2));
-  if (fault.fault) {
-    return fault;
-  }
-  ideal_gpr_write(ctx->hart, ctx->operands.rd, 0);
+  if (fault.fault) return fault;
+  if (hit) ideal_write_ram(pa, size, ideal_gpr_read(ctx->hart, ctx->operands.rs2));
+  ideal_gpr_write(ctx->hart, ctx->operands.rd, hit ? 0 : 1);
   return fault;
 }
 

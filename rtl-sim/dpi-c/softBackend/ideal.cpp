@@ -6,10 +6,42 @@
 
 #include "session/options.h"
 #include "session/session.h"
+#include "dpi-c/soft_clint/clint_dpi.h"
+#include "dpi-c/soft_plic/plic_dpi.h"
+#include "dpi-c/soft_uart/uart_dpi.h"
 
 namespace {
 
 constexpr uint64_t kResetPc = 0x80000000ull;
+constexpr unsigned kUartSource = 10;
+constexpr unsigned kMachineContext = 0;
+constexpr unsigned kSupervisorContext = 1;
+
+uint64_t update_devices() {
+  uart_update();
+  clint_update();
+  if (uart_irq_pending()) plic_set_source(kUartSource);
+  plic_update();
+  return (uint64_t{clint_software_pending(0)} << kMsi) |
+         (uint64_t{clint_timer_pending(0)} << kMti) |
+         (uint64_t{plic_irq_pending(kMachineContext)} << kMei) |
+         (uint64_t{plic_irq_pending(kSupervisorContext)} << kSei);
+}
+
+uint64_t pending_interrupt(const IdealHart& hart) {
+  const uint64_t pending = hart.mip() & hart.csr.mie;
+  uint64_t eligible = 0;
+  if (hart.priv < 3 || (hart.csr.mstatus & kMstatusMie)) {
+    eligible = pending & ~hart.csr.mideleg;
+  }
+  if (!eligible && (hart.priv == 0 || (hart.priv == 1 && (hart.csr.mstatus & kMstatusSie)))) {
+    eligible = pending & hart.csr.mideleg;
+  }
+  for (unsigned code : {kMei, kMsi, kMti, kSei, kSsi, kSti}) {
+    if (eligible & (1ull << code)) return kInterrupt | code;
+  }
+  return 0;
+}
 
 struct IdealConfig {
   bool enable = false;
@@ -43,8 +75,7 @@ void SoftBackend::reset() {
   hart_ = {};
   hart_.pc = kResetPc;
   hart_.priv = 3;
-  hart_.csr.mstatus = kMstatusUxl | kMstatusSxl;
-  ideal_mtime_write(0);
+  csr_init(hart_);
 }
 
 bool SoftBackend::decode(ExecContext* ctx, uint32_t raw,
@@ -84,13 +115,13 @@ IsaState SoftBackend::isa_state() const {
   state.mcause = hart_.csr.mcause;
   state.scause = hart_.csr.scause;
   state.satp = hart_.csr.satp;
-  state.mip = hart_.csr.mip;
+  state.mip = hart_.mip();
   state.mie = hart_.csr.mie;
   state.mscratch = hart_.csr.mscratch;
   state.sscratch = hart_.csr.sscratch;
   state.mideleg = hart_.csr.mideleg;
   state.medeleg = hart_.csr.medeleg;
-  state.fcsr = hart_.fpr.fcsr;
+  state.fcsr = hart_.csr.fcsr();
   return state;
 }
 
@@ -104,14 +135,19 @@ StepResult SoftBackend::step(uint64_t pc, uint32_t inst,
     session_fail();
     return {};
   }
+  hart_.device_mip = update_devices();
+  StepResult step_result;
+  const uint64_t interrupt = pending_interrupt(hart_);
+  if (interrupt) {
+    hart_.pc = ideal_raise(&hart_, interrupt, 0);
+    step_result.flush = true;
+    return step_result;
+  }
+  ExecResult result{};
   if (page_fault == 0 && access_fault == 0 && (pc & 1ull) == 0) {
     uint32_t fetched = 0;
-    if (!ideal_fetch_inst(&hart_, pc, &fetched)) {
-      std::fprintf(stderr, "softbackend fetch failed: pc=0x%" PRIx64 "\n", pc);
-      session_fail();
-      return {};
-    }
-    if (!same_inst(inst, fetched)) {
+    result = ideal_fetch_inst(&hart_, pc, &fetched);
+    if (!result.fault && !same_inst(inst, fetched)) {
       std::fprintf(stderr,
                    "softbackend inst mismatch: pc=0x%" PRIx64
                    " dut=0x%x mem=0x%x\n",
@@ -121,19 +157,19 @@ StepResult SoftBackend::step(uint64_t pc, uint32_t inst,
     }
   }
 
+  const uint64_t old_satp = hart_.csr.satp;
   ExecContext ctx{};
   ctx.hart = &hart_;
   ctx.inst = inst;
   ctx.len = 4;
 
-  ExecResult result{};
   if (page_fault != 0) {
     result = exec_fault(kExcInstPage, pc);
   } else if (access_fault != 0) {
     result = exec_fault(kExcInstAccess, pc);
   } else if ((pc & 1ull) != 0) {
     result = exec_fault(kExcInstMisaligned, pc);
-  } else {
+  } else if (!result.fault) {
     IdealDecoded decoded;
     if (!decode(&ctx, inst, &decoded)) {
       result = exec_fault(kExcIllegal, inst);
@@ -141,7 +177,6 @@ StepResult SoftBackend::step(uint64_t pc, uint32_t inst,
       result = decoded.exec(&ctx);
     }
   }
-  // 执行
   if (result.fault) {
     hart_.pc = ideal_raise(&hart_, result.cause, result.tval);
   } else if (result.taken) {
@@ -149,16 +184,19 @@ StepResult SoftBackend::step(uint64_t pc, uint32_t inst,
   } else {
     hart_.pc = pc + ctx.len;
   }
+  // Difftest skips MMIO and does not retire it on the reference.
+  if (!result.fault && !result.mmio) {
+    ideal_retire_counters(&hart_);
+  }
 
-  // A committed instruction, including a trap, retires one time tick.
-  ideal_mtime_tick();
   ideal_fix_sd(&hart_);
-  StepResult step_result;
   if (!result.fault) {
     step_result.taken = result.taken;
     step_result.target = result.target;
+    step_result.fencei = result.fencei;
   }
   step_result.mmio = result.mmio;
+  step_result.flush = step_result.fencei || hart_.csr.satp != old_satp;
   return step_result;
 }
 
@@ -178,7 +216,8 @@ extern "C" void ideal_backend_inst(uint64_t pc, unsigned int inst,
                                    unsigned char access_fault,
                                    unsigned char* taken, uint64_t* target,
                                    uint64_t* gpr, uint64_t* fpr, uint64_t* csr,
-                                   uint64_t* state_pc, unsigned char* mmio) {
+                                   uint64_t* state_pc, unsigned char* mmio,
+                                   unsigned char* flush, unsigned char* fencei) {
   if (current == nullptr) {
     std::fprintf(stderr, "ideal_backend_inst called without --ideal\n");
     std::abort();
@@ -188,6 +227,8 @@ extern "C" void ideal_backend_inst(uint64_t pc, unsigned int inst,
   *taken = step_result.taken ? 1 : 0;
   *target = step_result.target;
   *mmio = step_result.mmio ? 1 : 0;
+  *flush = step_result.flush ? 1 : 0;
+  *fencei = step_result.fencei ? 1 : 0;
   for (int i = 0; i < 32; ++i) {
     gpr[i] = state.gpr[i];
     fpr[i] = state.fpr[i];

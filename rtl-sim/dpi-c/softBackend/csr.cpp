@@ -1,13 +1,31 @@
 #include "dpi-c/softBackend/exec.h"
 
+#include <array>
+#include <iterator>
+
+#include "dpi-c/soft_clint/clint_dpi.h"
+
 namespace {
 
-constexpr uint64_t kSstatusWrite =
-    kMstatusSie | kMstatusSpie | kMstatusSpp | kMstatusFs | kMstatusSum |
-    kMstatusMxr;
-constexpr uint64_t kMstatusWrite =
-    kSstatusWrite | kMstatusMie | kMstatusMpie | kMstatusMpp | kMstatusMprv |
-    kMstatusTvm | kMstatusTw | kMstatusTsr;
+constexpr uint64_t kAll = UINT64_MAX;
+constexpr unsigned kAddressCount = 1u << 12;
+constexpr unsigned kCycle = 0xc00;
+constexpr unsigned kTime = 0xc01;
+constexpr unsigned kPmpcfg0 = 0x3a0;
+constexpr unsigned kPmpaddr0 = 0x3b0;
+constexpr unsigned kPmpCfgWords = 8;  // RV64 pmpcfg0, 2, ..., 14.
+constexpr unsigned kPmpAddrWords = 64;
+constexpr uint64_t kEpcMask = ~uint64_t{1};
+constexpr uint64_t kCycleBit = 1u << 0;
+constexpr uint64_t kTimeBit = 1u << 1;
+constexpr uint64_t kInstretBit = 1u << 2;
+constexpr uint64_t kCounterMask = kCycleBit | kTimeBit | kInstretBit;
+constexpr uint64_t kInhibitMask = kCycleBit | kInstretBit;
+constexpr uint64_t kSstatusWrite = kMstatusSie | kMstatusSpie | kMstatusSpp |
+                                   kMstatusFs | kMstatusSum | kMstatusMxr;
+constexpr uint64_t kMstatusWrite = kSstatusWrite | kMstatusMie | kMstatusMpie |
+                                   kMstatusMpp | kMstatusMprv | kMstatusTvm |
+                                   kMstatusTw | kMstatusTsr;
 constexpr uint64_t kMedelegMask =
     (1ull << kExcInstMisaligned) | (1ull << kExcInstAccess) |
     (1ull << kExcIllegal) | (1ull << kExcBreakpoint) |
@@ -15,395 +33,270 @@ constexpr uint64_t kMedelegMask =
     (1ull << kExcStoreMisaligned) | (1ull << kExcStoreAccess) |
     (1ull << kExcEcallU) | (1ull << kExcEcallS) | (1ull << kExcInstPage) |
     (1ull << kExcLoadPage) | (1ull << kExcStorePage);
-constexpr uint64_t kSieMask = (1ull << 1) | (1ull << 5) | (1ull << 9);
-constexpr uint64_t kMieMask = kSieMask | (1ull << 3) | (1ull << 7) | (1ull << 11);
-constexpr uint64_t kCounterMask = 0x7ull;
-constexpr uint64_t kMenvcfgStce = 1ull << 63;
-constexpr uint64_t kMenvcfgMask =
-    (1ull << 0) | (3ull << 4) | (1ull << 6) | (1ull << 7) | (1ull << 62) |
-    kMenvcfgStce;
-constexpr uint64_t kPmpAddrMask = (1ull << 54) - 1;
-constexpr unsigned kPmpEntries = 16;
+constexpr uint64_t kSieMask = (1ull << kSsi) | (1ull << kSti) | (1ull << kSei);
+constexpr uint64_t kMieMask = kSieMask | (1ull << kMsi) | (1ull << kMti) | (1ull << kMei);
 
-uint64_t legal_mpp(uint64_t value, uint64_t old) {
-  uint64_t mpp = value & kMstatusMpp;
-  if (mpp == (2ull << 11)) {
-    return old & kMstatusMpp;
+// A set/clear instruction selects only the bits named by rs1 or zimm.
+struct CsrWrite {
+  uint64_t value;
+  uint64_t mask;
+
+  uint64_t apply(uint64_t old) const { return (old & ~mask) | (value & mask); }
+};
+
+struct CsrDesc;
+using Read = uint64_t (*)(const IdealHart&, const CsrDesc&);
+using Write = void (*)(IdealHart&, const CsrDesc&, CsrWrite);
+using Check = bool (*)(const IdealHart&, const CsrDesc&);
+
+struct CsrDesc {
+  unsigned addr;
+  uint64_t Csr::*field = nullptr;
+  uint64_t read_mask = kAll;
+  uint64_t write_mask = kAll;
+  Read read = nullptr;
+  Write write = nullptr;
+  Check check = nullptr;
+  bool mmio = false;
+  uint64_t reset_value = 0;
+
+  uint64_t read_value(const IdealHart& hart) const {
+    uint64_t value = 0;
+    if (read) value = read(hart, *this);
+    else if (field) value = hart.csr.*field;
+    return value & read_mask;
   }
-  return mpp;
+
+  void write_value(IdealHart& hart, CsrWrite update) const {
+    update.mask &= write_mask;
+    if (write) write(hart, *this, update);
+    else if (field) hart.csr.*field = update.apply(hart.csr.*field);
+  }
+};
+
+bool fp_enabled(const IdealHart& hart, const CsrDesc&) {
+  return (hart.csr.mstatus & kMstatusFs) != 0;
 }
 
-uint64_t write_masked(uint64_t old, uint64_t value, uint64_t mask) {
-  return (old & ~mask) | (value & mask);
+void write_fp_field(IdealHart& hart, const CsrDesc& csr, CsrWrite update) {
+  auto& field = hart.csr.*csr.field;
+  field = update.apply(field);
+  hart.csr.mstatus |= kMstatusFsDirty;
 }
 
-void dirty_fp(IdealHart* hart) {
-  hart->csr.mstatus = (hart->csr.mstatus & ~kMstatusFs) | kMstatusFsDirty;
+uint64_t read_fcsr(const IdealHart& hart, const CsrDesc&) { return hart.csr.fcsr(); }
+
+void write_fcsr(IdealHart& hart, const CsrDesc&, CsrWrite update) {
+  const uint64_t value = update.apply(hart.csr.fcsr());
+  hart.csr.fflags = value & kFlagsMask;
+  hart.csr.frm = (value >> kRoundingShift) & kRoundingMask;
+  hart.csr.mstatus |= kMstatusFsDirty;
 }
 
-bool fp_on(const IdealHart* hart) {
-  return (hart->csr.mstatus & kMstatusFs) != 0;
+uint64_t read_status(const IdealHart& hart, const CsrDesc&) {
+  const bool dirty = (hart.csr.mstatus & kMstatusFs) == kMstatusFsDirty;
+  return (hart.csr.mstatus & ~kMstatusSd) | (dirty ? kMstatusSd : 0);
 }
 
-uint64_t pmp_cfg_read(const IdealHart* hart, unsigned first) {
+void write_mstatus(IdealHart& hart, const CsrDesc&, CsrWrite update) {
+  const uint64_t old = hart.csr.mstatus;
+  uint64_t value = update.apply(old);
+  constexpr uint64_t kReservedMpp = 2ull << 11;
+  if ((value & kMstatusMpp) == kReservedMpp) {
+    value = (value & ~kMstatusMpp) | (old & kMstatusMpp);
+  }
+  hart.csr.mstatus = value;
+}
+
+constexpr uint64_t kTvecMode = 3;
+constexpr uint64_t kVectored = 1;
+
+void write_tvec(IdealHart& hart, const CsrDesc& csr, CsrWrite update) {
+  auto& slot = hart.csr.*csr.field;
+  uint64_t value = update.apply(slot);
+  if ((value & kTvecMode) > kVectored) value = (value & ~kTvecMode) | (slot & kTvecMode);
+  slot = value;
+}
+
+uint64_t read_sie(const IdealHart& hart, const CsrDesc&) {
+  return hart.csr.mie & hart.csr.mideleg;
+}
+
+uint64_t read_mip(const IdealHart& hart, const CsrDesc&) { return hart.mip(); }
+uint64_t read_sip(const IdealHart& hart, const CsrDesc&) { return hart.mip() & hart.csr.mideleg; }
+
+void write_delegated(IdealHart& hart, const CsrDesc& csr, CsrWrite update) {
+  auto& slot = hart.csr.*csr.field;
+  update.mask &= hart.csr.mideleg;
+  slot = update.apply(slot);
+}
+
+bool satp_accessible(const IdealHart& hart, const CsrDesc&) {
+  return hart.priv != 1 || !(hart.csr.mstatus & kMstatusTvm);
+}
+
+void write_satp(IdealHart& hart, const CsrDesc&, CsrWrite update) {
+  constexpr uint64_t kMode = 0xfull << 60;
+  constexpr uint64_t kSv39 = 8ull << 60;
+  constexpr uint64_t kSv48 = 9ull << 60;
+  uint64_t value = update.apply(hart.csr.satp);
+  const uint64_t mode = value & kMode;
+  if (mode != 0 && mode != kSv39 && mode != kSv48) {
+    value = (value & ~kMode) | (hart.csr.satp & kMode);
+  }
+  hart.csr.satp = value;
+}
+
+bool counter_accessible(const IdealHart& hart, const CsrDesc& csr) {
+  if (hart.priv == 3) return true;
+  const uint64_t bit = 1ull << (csr.addr - kCycle);
+  return (hart.csr.mcounteren & bit) && (hart.priv != 0 || (hart.csr.scounteren & bit));
+}
+
+uint64_t read_time(const IdealHart&, const CsrDesc&) { return clint_time(); }
+uint64_t read_misa(const IdealHart&, const CsrDesc&) { return kMisa; }
+
+constexpr uint8_t kPmpLock = 0x80;
+constexpr uint8_t kPmpMatch = 0x18;
+constexpr uint8_t kPmpTor = 0x08;
+constexpr uint8_t kPmpR = 1, kPmpW = 2, kPmpX = 4;
+constexpr unsigned kCfgPerWord = sizeof(uint64_t);
+constexpr uint64_t kPmpAddrMask = (1ull << 54) - 1;
+
+unsigned first_pmpcfg(unsigned addr) { return (addr - kPmpcfg0) / 2 * kCfgPerWord; }
+
+uint64_t read_pmpcfg(const IdealHart& hart, const CsrDesc& csr) {
+  const unsigned first = first_pmpcfg(csr.addr);
   uint64_t value = 0;
-  for (unsigned i = 0; i < 8; i++) {
-    unsigned index = first + i;
-    if (index < kPmpEntries) {
-      value |= static_cast<uint64_t>(hart->csr.pmpcfg[index]) << (8u * i);
-    }
+  for (unsigned i = 0; i < kCfgPerWord && first + i < std::size(hart.csr.pmpcfg); ++i) {
+    value |= uint64_t{hart.csr.pmpcfg[first + i]} << (8 * i);
   }
   return value;
 }
 
-void pmp_cfg_write(IdealHart* hart, unsigned first, uint64_t value) {
-  constexpr uint64_t kKeep = 0x9fu;
-  for (unsigned i = 0; i < 8; i++) {
-    unsigned index = first + i;
-    if (index >= kPmpEntries || (hart->csr.pmpcfg[index] & 0x80u) != 0) {
-      continue;
-    }
-    uint8_t cfg = static_cast<uint8_t>((value >> (8u * i)) & kKeep);
-    if ((cfg & 1u) == 0) {
-      cfg = static_cast<uint8_t>(cfg & ~2u);
-    }
-    hart->csr.pmpcfg[index] = cfg;
+void write_pmpcfg(IdealHart& hart, const CsrDesc& csr, CsrWrite update) {
+  const unsigned first = first_pmpcfg(csr.addr);
+  for (unsigned i = 0; i < kCfgPerWord && first + i < std::size(hart.csr.pmpcfg); ++i) {
+    auto& cfg = hart.csr.pmpcfg[first + i];
+    if (cfg & kPmpLock) continue;
+    const CsrWrite byte{update.value >> (8 * i), (update.mask >> (8 * i)) & 0xff};
+    cfg = byte.apply(cfg) & (kPmpLock | kPmpMatch | kPmpR | kPmpW | kPmpX);
+    if (!(cfg & kPmpR)) cfg &= ~kPmpW;
   }
 }
 
-bool pmp_addr_locked(const IdealHart* hart, unsigned index) {
-  if ((hart->csr.pmpcfg[index] & 0x80u) != 0) {
-    return true;
-  }
-  if (index + 1 < kPmpEntries &&
-      (hart->csr.pmpcfg[index + 1] & 0x98u) == 0x88u) {
-    return true;
-  }
-  return false;
+uint64_t read_pmpaddr(const IdealHart& hart, const CsrDesc& csr) {
+  const unsigned i = csr.addr - kPmpaddr0;
+  return i < std::size(hart.csr.pmpaddr) ? hart.csr.pmpaddr[i] : 0;
 }
 
-bool counter_ok(const IdealHart* hart, unsigned index) {
-  if (hart->priv >= 3) {
-    return true;
+void write_pmpaddr(IdealHart& hart, const CsrDesc& csr, CsrWrite update) {
+  const unsigned i = csr.addr - kPmpaddr0;
+  const auto& cfg = hart.csr.pmpcfg;
+  if (i >= std::size(cfg) || (cfg[i] & kPmpLock)) return;
+  // A locked TOR entry also locks the address that supplies its lower bound.
+  if (i + 1 < std::size(cfg) &&
+      (cfg[i + 1] & (kPmpLock | kPmpMatch)) == (kPmpLock | kPmpTor)) {
+    return;
   }
-  uint64_t bit = 1ull << index;
-  if ((hart->csr.mcounteren & bit) == 0) {
-    return false;
-  }
-  if (hart->priv == 0 && (hart->csr.scounteren & bit) == 0) {
-    return false;
-  }
-  return true;
+  hart.csr.pmpaddr[i] = update.apply(hart.csr.pmpaddr[i]);
 }
 
-uint64_t tvec_write(uint64_t old, uint64_t value) {
-  uint64_t mode = value & 3ull;
-  if (mode > 1) {
-    mode = old & 3ull;
+// Ordinary CSRs need only an address and a field. Add masks and callbacks for
+// restricted fields, aliases, dynamic permissions, or device reads.
+constexpr CsrDesc kCsrs[] = {
+    {0x001, &Csr::fflags, kFlagsMask, kFlagsMask, nullptr, write_fp_field, fp_enabled},
+    {0x002, &Csr::frm, kRoundingMask, kRoundingMask, nullptr, write_fp_field, fp_enabled},
+    {0x003, nullptr, 0xff, 0xff, read_fcsr, write_fcsr, fp_enabled},
+    {0x100, &Csr::mstatus, kSstatusWrite | kMstatusUxl | kMstatusSd, kSstatusWrite, read_status},
+    {0x104, &Csr::mie, kSieMask, kSieMask, read_sie, write_delegated},
+    {0x105, &Csr::stvec, kAll, kAll, nullptr, write_tvec},
+    {0x106, &Csr::scounteren, kCounterMask, kCounterMask},
+    {0x140, &Csr::sscratch},
+    {0x141, &Csr::sepc, kEpcMask, kEpcMask},
+    {0x142, &Csr::scause},
+    {0x143, &Csr::stval},
+    {0x144, &Csr::mip, kSieMask, 1ull << kSsi, read_sip, write_delegated},
+    {0x180, &Csr::satp, kAll, kAll, nullptr, write_satp, satp_accessible},
+    {0x300, &Csr::mstatus, kMstatusWrite | kMstatusUxl | kMstatusSxl | kMstatusSd,
+     kMstatusWrite, read_status, write_mstatus, nullptr, false, kMstatusUxl | kMstatusSxl},
+    {0x301, nullptr, kAll, 0, read_misa},
+    {0x302, &Csr::medeleg, kMedelegMask, kMedelegMask},
+    {0x303, &Csr::mideleg, kSieMask, kSieMask},
+    {0x304, &Csr::mie, kMieMask, kMieMask},
+    {0x305, &Csr::mtvec, kAll, kAll, nullptr, write_tvec},
+    {0x306, &Csr::mcounteren, kCounterMask, kCounterMask},
+    {0x320, &Csr::mcountinhibit, kInhibitMask, kInhibitMask},
+    {0x340, &Csr::mscratch},
+    {0x341, &Csr::mepc, kEpcMask, kEpcMask},
+    {0x342, &Csr::mcause},
+    {0x343, &Csr::mtval},
+    {0x344, &Csr::mip, kMieMask, kSieMask, read_mip},
+    {0xb00, &Csr::mcycle},
+    {0xb02, &Csr::minstret},
+    {kCycle, &Csr::mcycle, kAll, 0, nullptr, nullptr, counter_accessible},
+    {kTime, nullptr, kAll, 0, read_time, nullptr, counter_accessible, true},
+    {0xc02, &Csr::minstret, kAll, 0, nullptr, nullptr, counter_accessible},
+    {0xf11}, {0xf12}, {0xf13}, {0xf14}, {0xf15}, // read-zero machine IDs
+};
+
+constexpr auto make_pmp_csrs() {
+  std::array<CsrDesc, kPmpCfgWords + kPmpAddrWords> entries{};
+  for (unsigned i = 0; i < kPmpCfgWords; ++i) {
+    entries[i] = {kPmpcfg0 + i * 2, nullptr, kAll, kAll, read_pmpcfg, write_pmpcfg};
   }
-  return (value & ~3ull) | mode;
+  for (unsigned i = 0; i < kPmpAddrWords; ++i) {
+    entries[kPmpCfgWords + i] = {kPmpaddr0 + i, nullptr, kAll, kPmpAddrMask,
+                                 read_pmpaddr, write_pmpaddr};
+  }
+  return entries;
 }
 
-bool read_csr(IdealHart* hart, uint64_t csr, bool write, uint64_t* value) {
-  if (csr > 0xfff) {
-    return false;
-  }
-  unsigned need = static_cast<unsigned>((csr >> 8) & 3u);
-  if (hart->priv < need) {
-    return false;
-  }
-  if (write && ((csr >> 10) & 3u) == 3u) {
-    return false;
-  }
-  if (hart->priv == 1 && (hart->csr.mstatus & kMstatusTvm) != 0 && csr == 0x180) {
-    return false;
-  }
+constexpr auto kPmpCsrs = make_pmp_csrs();
+constexpr auto kCsrMap = [] {
+  std::array<const CsrDesc*, kAddressCount> map{};
+  for (const auto& csr : kCsrs) map[csr.addr] = &csr;
+  for (const auto& csr : kPmpCsrs) map[csr.addr] = &csr;
+  return map;
+}();
 
-  switch (csr) {
-    case 0x001:
-      if (!fp_on(hart)) return false;
-      *value = hart->fpr.fcsr & 0x1fu;
-      return true;
-    case 0x002:
-      if (!fp_on(hart)) return false;
-      *value = (hart->fpr.fcsr >> 5) & 7u;
-      return true;
-    case 0x003:
-      if (!fp_on(hart)) return false;
-      *value = hart->fpr.fcsr & 0xffu;
-      return true;
-    case 0x100:
-      *value = hart->csr.mstatus & (kSstatusWrite | kMstatusUxl);
-      if ((hart->csr.mstatus & kMstatusFs) == kMstatusFsDirty) {
-        *value |= kMstatusSd;
-      }
-      return true;
-    case 0x104:
-      *value = hart->csr.mie & hart->csr.mideleg & kSieMask;
-      return true;
-    case 0x105:
-      *value = hart->csr.stvec;
-      return true;
-    case 0x106:
-      *value = hart->csr.scounteren & kCounterMask;
-      return true;
-    case 0x10A:
-      *value = hart->csr.senvcfg;
-      return true;
-    case 0x140:
-      *value = hart->csr.sscratch;
-      return true;
-    case 0x141:
-      *value = hart->csr.sepc;
-      return true;
-    case 0x142:
-      *value = hart->csr.scause;
-      return true;
-    case 0x143:
-      *value = hart->csr.stval;
-      return true;
-    case 0x144:
-      *value = hart->csr.mip & hart->csr.mideleg & kSieMask;
-      return true;
-    case 0x14D:
-      *value = hart->csr.stimecmp;
-      return true;
-    case 0x180:
-      *value = hart->csr.satp;
-      return true;
-    case 0x300:
-      *value = hart->csr.mstatus & (kMstatusWrite | kMstatusUxl | kMstatusSxl);
-      if ((hart->csr.mstatus & kMstatusFs) == kMstatusFsDirty) {
-        *value |= kMstatusSd;
-      }
-      return true;
-    case 0x301:
-      *value = kMisa;
-      return true;
-    case 0x302:
-      *value = hart->csr.medeleg & kMedelegMask;
-      return true;
-    case 0x303:
-      *value = hart->csr.mideleg & kSieMask;
-      return true;
-    case 0x304:
-      *value = hart->csr.mie & kMieMask;
-      return true;
-    case 0x305:
-      *value = hart->csr.mtvec;
-      return true;
-    case 0x306:
-      *value = hart->csr.mcounteren & kCounterMask;
-      return true;
-    case 0x30A:
-      *value = hart->csr.menvcfg & kMenvcfgMask;
-      return true;
-    case 0x320:
-      *value = hart->csr.mcountinhibit & 0x5ull;
-      return true;
-    case 0x340:
-      *value = hart->csr.mscratch;
-      return true;
-    case 0x341:
-      *value = hart->csr.mepc;
-      return true;
-    case 0x342:
-      *value = hart->csr.mcause;
-      return true;
-    case 0x343:
-      *value = hart->csr.mtval;
-      return true;
-    case 0x344:
-      *value = hart->csr.mip & kMieMask;
-      return true;
-    case 0xB00:
-      *value = hart->csr.mcycle;
-      return true;
-    case 0xB02:
-      *value = hart->csr.minstret;
-      return true;
-    case 0xC00:
-      if (!counter_ok(hart, 0)) return false;
-      *value = hart->csr.mcycle;
-      return true;
-    case 0xC01:
-      if (!counter_ok(hart, 1)) return false;
-      *value = ideal_mtime();
-      return true;
-    case 0xC02:
-      if (!counter_ok(hart, 2)) return false;
-      *value = hart->csr.minstret;
-      return true;
-    case 0xF11:
-    case 0xF12:
-    case 0xF13:
-    case 0xF14:
-    case 0xF15:
-      *value = 0;
-      return true;
-    default:
-      break;
+static_assert([] {
+  unsigned count = 0;
+  for (const auto* csr : kCsrMap) {
+    if (csr) ++count;
   }
+  return count == std::size(kCsrs) + kPmpCsrs.size();
+}(), "duplicate CSR address");
 
-  if ((csr & 1ull) == 0 && csr >= 0x3A0 && csr <= 0x3AE) {
-    unsigned first = static_cast<unsigned>((csr - 0x3A0) * 4u);
-    *value = first < kPmpEntries ? pmp_cfg_read(hart, first) : 0;
-    return true;
-  }
-  if (csr >= 0x3B0 && csr <= 0x3EF) {
-    unsigned index = static_cast<unsigned>(csr - 0x3B0);
-    *value = index < kPmpEntries ? hart->csr.pmpaddr[index] : 0;
-    return true;
-  }
-  return false;
-}
-
-bool write_csr(IdealHart* hart, uint64_t csr, uint64_t value) {
-  uint64_t ignored = 0;
-  if (!read_csr(hart, csr, true, &ignored)) {
-    return false;
-  }
-  switch (csr) {
-    case 0x001:
-      hart->fpr.fcsr = (hart->fpr.fcsr & ~0x1full) | (value & 0x1fu);
-      dirty_fp(hart);
-      return true;
-    case 0x002:
-      hart->fpr.fcsr = (hart->fpr.fcsr & ~0xe0ull) | ((value & 7u) << 5);
-      dirty_fp(hart);
-      return true;
-    case 0x003:
-      hart->fpr.fcsr = value & 0xffu;
-      dirty_fp(hart);
-      return true;
-    case 0x100: {
-      uint64_t merged = write_masked(hart->csr.mstatus, value, kSstatusWrite);
-      hart->csr.mstatus = merged;
-      return true;
-    }
-    case 0x104: {
-      uint64_t mask = hart->csr.mideleg & kSieMask;
-      hart->csr.mie = (hart->csr.mie & ~mask) | (value & mask);
-      return true;
-    }
-    case 0x105:
-      hart->csr.stvec = tvec_write(hart->csr.stvec, value);
-      return true;
-    case 0x106:
-      hart->csr.scounteren = value & kCounterMask;
-      return true;
-    case 0x10A:
-      hart->csr.senvcfg = value;
-      return true;
-    case 0x140:
-      hart->csr.sscratch = value;
-      return true;
-    case 0x141:
-      hart->csr.sepc = value & ~1ull;
-      return true;
-    case 0x142:
-      hart->csr.scause = value;
-      return true;
-    case 0x143:
-      hart->csr.stval = value;
-      return true;
-    case 0x144: {
-      uint64_t mask = hart->csr.mideleg & ((1ull << 1) | (1ull << 5));
-      hart->csr.mip = (hart->csr.mip & ~mask) | (value & mask);
-      return true;
-    }
-    case 0x14D:
-      hart->csr.stimecmp = value;
-      return true;
-    case 0x180: {
-      uint64_t mode = value & (0xfull << 60);
-      if (mode != 0 && mode != (8ull << 60) && mode != (9ull << 60) &&
-          mode != (10ull << 60)) {
-        mode = hart->csr.satp & (0xfull << 60);
-      }
-      hart->csr.satp = mode | (value & (((1ull << 16) - 1ull) << 44)) |
-                   (value & ((1ull << 44) - 1ull));
-      return true;
-    }
-    case 0x300: {
-      uint64_t merged = write_masked(hart->csr.mstatus, value, kMstatusWrite);
-      merged = (merged & ~kMstatusMpp) | legal_mpp(merged, hart->csr.mstatus);
-      hart->csr.mstatus = merged;
-      return true;
-    }
-    case 0x301:
-      return true;
-    case 0x302:
-      hart->csr.medeleg = value & kMedelegMask;
-      return true;
-    case 0x303:
-      hart->csr.mideleg = value & kSieMask;
-      return true;
-    case 0x304:
-      hart->csr.mie = value & kMieMask;
-      return true;
-    case 0x305:
-      hart->csr.mtvec = tvec_write(hart->csr.mtvec, value);
-      return true;
-    case 0x306:
-      hart->csr.mcounteren = value & kCounterMask;
-      return true;
-    case 0x30A:
-      hart->csr.menvcfg = value & kMenvcfgMask;
-      return true;
-    case 0x320:
-      hart->csr.mcountinhibit = value & 0x5ull;
-      return true;
-    case 0x340:
-      hart->csr.mscratch = value;
-      return true;
-    case 0x341:
-      hart->csr.mepc = value & ~1ull;
-      return true;
-    case 0x342:
-      hart->csr.mcause = value;
-      return true;
-    case 0x343:
-      hart->csr.mtval = value;
-      return true;
-    case 0x344: {
-      uint64_t mask = kSieMask;
-      hart->csr.mip = (hart->csr.mip & ~mask) | (value & mask);
-      return true;
-    }
-    case 0xB00:
-      hart->csr.mcycle = value;
-      return true;
-    case 0xB02:
-      hart->csr.minstret = value;
-      return true;
-    case 0xF11:
-    case 0xF12:
-    case 0xF13:
-    case 0xF14:
-    case 0xF15:
-      return true;
-    default:
-      break;
-  }
-  if ((csr & 1ull) == 0 && csr >= 0x3A0 && csr <= 0x3AE) {
-    unsigned first = static_cast<unsigned>((csr - 0x3A0) * 4u);
-    if (first < kPmpEntries) {
-      pmp_cfg_write(hart, first, value);
-    }
-    return true;
-  }
-  if (csr >= 0x3B0 && csr <= 0x3EF) {
-    unsigned index = static_cast<unsigned>(csr - 0x3B0);
-    if (index < kPmpEntries && !pmp_addr_locked(hart, index)) {
-      hart->csr.pmpaddr[index] = value & kPmpAddrMask;
-    }
-    return true;
-  }
-  return false;
+const CsrDesc* csr_lookup(const IdealHart& hart, uint64_t addr, bool writing) {
+  if (addr >= kCsrMap.size()) return nullptr;
+  const auto* csr = kCsrMap[addr];
+  if (!csr) return nullptr;
+  // CSR[9:8] encodes the minimum privilege; CSR[11:10] == 3 is read-only.
+  const unsigned min_priv = (addr >> 8) & 3;
+  const bool read_only = (addr >> 10) == 3;
+  if (hart.priv < min_priv || (writing && read_only)) return nullptr;
+  if (csr->check && !csr->check(hart, *csr)) return nullptr;
+  return csr;
 }
 
 }  // namespace
+
+void csr_init(IdealHart& hart) {
+  hart.csr = {};
+  for (const auto& csr : kCsrs) {
+    if (csr.reset_value) hart.csr.*csr.field = csr.reset_value;
+  }
+}
+
+void ideal_retire_counters(IdealHart* hart) {
+  if ((hart->csr.mcountinhibit & kCycleBit) == 0) {
+    hart->csr.mcycle += 1;
+  }
+  if ((hart->csr.mcountinhibit & kInstretBit) == 0) {
+    hart->csr.minstret += 1;
+  }
+}
 
 void ideal_fix_sd(IdealHart* hart) {
   if ((hart->csr.mstatus & kMstatusFs) == kMstatusFsDirty) {
@@ -414,9 +307,10 @@ void ideal_fix_sd(IdealHart* hart) {
 }
 
 uint64_t ideal_raise(IdealHart* hart, uint64_t cause, uint64_t tval) {
-  uint64_t code = cause & ((1ull << 63) - 1ull);
-  bool to_s = hart->priv <= 1 && code < 64 &&
-              ((hart->csr.medeleg >> code) & 1ull) != 0;
+  uint64_t code = cause & ~kInterrupt;
+  const uint64_t delegation = (cause & kInterrupt) ? hart->csr.mideleg : hart->csr.medeleg;
+  bool to_s =
+      hart->priv <= 1 && code < 64 && ((delegation >> code) & 1ull) != 0;
   uint64_t status = hart->csr.mstatus;
   uint64_t vector = 0;
   if (to_s) {
@@ -442,29 +336,26 @@ uint64_t ideal_raise(IdealHart* hart, uint64_t cause, uint64_t tval) {
     vector = hart->csr.mtvec;
   }
   hart->csr.mstatus = status;
-  return vector & ~3ull;
+  const bool vectored = (cause & kInterrupt) && (vector & kTvecMode) == kVectored;
+  return (vector & ~kTvecMode) + (vectored ? 4 * code : 0);
 }
 
-ExecResult ideal_csr(ExecContext* ctx, int op, bool imm) {
-  uint64_t csr = ctx->operands.imm;
-  uint64_t src = imm ? ctx->operands.rs1
-                     : ideal_gpr_read(ctx->hart, ctx->operands.rs1);
-  bool writing = op == 0 || src != 0;
-  uint64_t old = 0;
-  if (!read_csr(ctx->hart, csr, writing, &old)) {
-    return exec_fault(kExcIllegal, ctx->inst);
-  }
+ExecResult ideal_csr(ExecContext* ctx, CsrOp op, bool imm) {
+  IdealHart& hart = *ctx->hart;
+  const auto& operands = ctx->operands;
+  const bool writing = op == CsrOp::Write || operands.rs1 != 0;
+  const CsrDesc* csr = csr_lookup(hart, operands.imm, writing);
+  if (!csr) return exec_fault(kExcIllegal, ctx->inst);
+
+  const bool reading = op != CsrOp::Write || operands.rd != 0;
+  const uint64_t old = reading ? csr->read_value(hart) : 0;
   if (writing) {
-    uint64_t next = src;
-    if (op == 1) {
-      next = old | src;
-    } else if (op == 2) {
-      next = old & ~src;
-    }
-    if (!write_csr(ctx->hart, csr, next)) {
-      return exec_fault(kExcIllegal, ctx->inst);
-    }
+    const uint64_t src = imm ? operands.rs1 : hart.gpr.read(operands.rs1);
+    const uint64_t mask = op == CsrOp::Write ? kAll : src;
+    csr->write_value(hart, {op == CsrOp::Clear ? 0 : src, mask});
   }
-  ideal_gpr_write(ctx->hart, ctx->operands.rd, old);
-  return {};
+  hart.gpr.write(operands.rd, old);
+  ExecResult result;
+  result.mmio = csr->mmio;
+  return result;
 }
