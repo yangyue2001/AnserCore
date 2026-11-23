@@ -174,7 +174,8 @@ class BPU extends BPUModule with FrontendHelper {
   val s2Prediction = Wire(new BPUPrediction)
   s2Prediction := Mux(ftbHit, s2FTBPrediction, s2S1Prediction)
   s2Override := s2Fire && ftbHit && (
-    s2Prediction.target =/= s2S1Prediction.target ||
+    s2Prediction.taken =/= s2S1Prediction.taken ||
+      s2Prediction.target =/= s2S1Prediction.target ||
       s2Prediction.endOffset =/= s2S1Prediction.endOffset
   )
   s2Target := s2Prediction.target
@@ -204,13 +205,16 @@ class BPU extends BPUModule with FrontendHelper {
   val ittageTarget = ittage.io.prediction.target
 
   s3Target := Mux(s3UseRAS, rasTarget, Mux(s3UseITTAGE, ittageTarget, s3S2Prediction.target))
-  s3Override := s3ValidOut && (s3Target =/= s3S2Prediction.target)
 
   val s3Prediction = Wire(new BPUPrediction)
   s3Prediction.target := s3Target
   s3Prediction.endOffset := s3S2Prediction.endOffset
   s3Prediction.endCFIAttribute := s3CFIAttribute
   s3Prediction.taken := s3S2Prediction.taken || s3UseRAS || s3UseITTAGE
+
+  s3Override := s3ValidOut && (
+    s3Target =/= s3S2Prediction.target || s3Prediction.taken =/= s3S2Prediction.taken
+  )
 
   val callReturnPC = (s3PC + s3Prediction.endOffset + 1.U)(pcWidth - 1, 0)
   ras.io.specUpate.valid := s3ValidOut && (s3CFIAttribute.hasPush || s3CFIAttribute.hasPop)
@@ -227,7 +231,7 @@ class BPU extends BPUModule with FrontendHelper {
   s3Result.meta.ftb := s3FTBMeta
   s3Result.meta.tage := s3TAGEMeta
   s3Result.meta.ittage := ittage.io.meta
-  s3Result.meta.phr := phr.io.meta
+  s3Result.meta.phr := phr.io.s3Checkpoint
   s3Result.meta.ras := ras.io.meta
   s3Result.prediction := s3Prediction
   s3Result.s3FTQPtr := s3FTQPtr
@@ -236,22 +240,23 @@ class BPU extends BPUModule with FrontendHelper {
   io.toFTQ.s3Result.valid := s3ValidOut
   io.toFTQ.s3Result.bits := s3Result
 
+  phr.io.s1Fire := s1Fire
   phr.io.s2Fire := s2Fire
-  phr.io.s1Update.valid := s1Fire && s1Prediction.taken
-  phr.io.s1Update.bits.startPC := s1PC
-  phr.io.s1Update.bits.target := s1Target
+  phr.io.s1TakenUpdate.valid := s1Fire && s1Prediction.taken
+  phr.io.s1TakenUpdate.bits.startPC := s1PC
+  phr.io.s1TakenUpdate.bits.target := s1Target
   phr.io.s2Override.valid := s2Override
   phr.io.s2Override.bits.taken := s2Prediction.taken
-  phr.io.s2Override.bits.update.startPC := s2PC
-  phr.io.s2Override.bits.update.target := s2Target
+  phr.io.s2Override.bits.path.startPC := s2PC
+  phr.io.s2Override.bits.path.target := s2Target
   phr.io.s3Override.valid := s3Override
   phr.io.s3Override.bits.taken := s3Prediction.taken
-  phr.io.s3Override.bits.update.startPC := s3PC
-  phr.io.s3Override.bits.update.target := s3Target
+  phr.io.s3Override.bits.path.startPC := s3PC
+  phr.io.s3Override.bits.path.target := s3Target
   phr.io.redirect.valid := redirectValid
-  phr.io.redirect.bits.restore := redirect.meta.phr
-  phr.io.redirect.bits.update.taken := redirect.taken
-  phr.io.redirect.bits.update.update.startPC := redirectCFIPC
-  phr.io.redirect.bits.update.update.target := redirect.target
-  phr.io.trainMeta := io.fromFTQ.train.bits.meta.phr
+  phr.io.redirect.bits.checkpoint := redirect.meta.phr
+  phr.io.redirect.bits.correction.taken := redirect.taken
+  phr.io.redirect.bits.correction.path.startPC := redirect.startPC
+  phr.io.redirect.bits.correction.path.target := redirect.target
+  phr.io.trainCheckpoint := io.fromFTQ.train.bits.meta.phr
 }

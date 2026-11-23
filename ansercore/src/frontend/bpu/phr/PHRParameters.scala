@@ -19,7 +19,7 @@ class FoldedHistoryInfo(
 case class PHRParameters(
   shamt: Int = 2,
   pathHashWidth: Int = 14,
-  ftqFullFix: Int =  2,
+  pipelineReserveChunks: Int = 2,
 ){
   require(pathHashWidth % shamt == 0)
 }
@@ -30,19 +30,19 @@ trait HasPHRParameters extends HasBPUParameters {
 
   def Shamt = phrParameters.shamt
   def HashWidth = phrParameters.pathHashWidth
-  def FTQFullFix = phrParameters.ftqFullFix
+  def PipelineReserveChunks = phrParameters.pipelineReserveChunks
 
   def HashChunks = HashWidth / Shamt
   def RemainChunks = HashChunks - 1
 
-  def MaxHistLens = MaxTableHistoryLength
-  def MaxHistChunks = (MaxHistLens + Shamt - 1) / Shamt
+  def MaxHistoryBits = MaxTableHistoryLength
+  def LogicalHistoryChunks = (MaxHistoryBits + Shamt - 1) / Shamt
 
-  // 每条 taken 插入 Shamt。FTQ 中每个块最多记一次，再留 FTQFullFix(BPU 内部流水线) 个Shamt。
-  def HistoryLengthRaw = MaxHistLens + (FTQSize + FTQFullFix) * Shamt
-  def HistoryLength = (HistoryLengthRaw + Shamt - 1) / Shamt * Shamt
-  def HistoryChunks = HistoryLength / Shamt
-  def PtrWidth = log2Up(HistoryChunks)
+  // 每次 taken 推进一个槽。每个 FTQ 表项预留一槽，BPU 流水线另预留 PipelineReserveChunks 个槽。
+  def UnalignedRingBits = MaxHistoryBits + (FTQSize + PipelineReserveChunks) * Shamt
+  def RingBits = (UnalignedRingBits + Shamt - 1) / Shamt * Shamt
+  def RingChunks = RingBits / Shamt
+  def PtrWidth = log2Up(RingChunks)
 
  //per FoldedHistoryInfo
   def FoldHistoryLength(implicit info: FoldedHistoryInfo): Int = info.HistoryLength
@@ -50,7 +50,8 @@ trait HasPHRParameters extends HasBPUParameters {
   require(Shamt > 0, "Shamt must be > 0")
   require(HashWidth > 0, "HashWidth must be > 0")
   require(HashWidth % Shamt == 0, "HashWidth must divide by Shamt")
-  require(FTQFullFix >= 0, "FTQFullFix must be >= 0")
-  require(MaxHistLens > 0, "MaxHistLens must be > 0")
-  require(HistoryChunks > MaxHistChunks, "PHR storage must be longer than one logical history")
+  require(PipelineReserveChunks >= 0, "PipelineReserveChunks must be >= 0")
+  require(MaxHistoryBits > 0, "MaxHistoryBits must be > 0")
+  require(RemainChunks * Shamt < MaxHistoryBits, "saved PHR bits must fit below the oldest history bit")
+  require(RingChunks > LogicalHistoryChunks, "PHR storage must be longer than one logical history")
 }

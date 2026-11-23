@@ -3,15 +3,15 @@ package ansercore.frontend.bpu.phr
 import chisel3._
 import chisel3.util._
 
-import utils.QueuePtr
+import utils.{QueuePtr, XorFold}
 
 
 class PHRPtr(chunks: Int) extends QueuePtr[PHRPtr](chunks)
 
 
 class PHRMeta extends PHRBundle {
-  val ptr = new PHRPtr(HistoryChunks)
-  val lowBits = Vec(RemainChunks,UInt(Shamt.W))
+  val nextWritePtr = new PHRPtr(RingChunks)
+  val savedLowChunks = Vec(RemainChunks, UInt(Shamt.W))
 }
 
 class PHRUpdate extends PHRBundle {
@@ -21,111 +21,64 @@ class PHRUpdate extends PHRBundle {
 
 class PHROverride extends PHRBundle {
   val taken = Bool()
-  val update = new PHRUpdate
+  val path = new PHRUpdate
 }
 
 class PHRRedirect extends PHRBundle {
-  val restore = new PHRMeta
-  val update = new PHROverride
+  val checkpoint = new PHRMeta
+  val correction = new PHROverride
 }
 
 class PHRFoldedHistory(implicit info: FoldedHistoryInfo) extends PHRBundle with PHRHelper {
 
-  require(FoldedLength >= Shamt)
   val foldInfo = info
-  val foldedHist: UInt = UInt(FoldedLength.W)
+  val foldedHist = UInt(info.FoldedLength.W)
 
-  //def update(): PHRFoldedHistory
-  //def fold() : PHRFoldedHistory
+  def foldFromPHR(logicalPHR: UInt): UInt =
+    computeFolded(logicalPHR, info.FoldedLength, info.HistoryLength)
 
-/*
-  def needOldestBits: Boolean = info.HistoryLength > info.FoldedLength
-  def oldestBitToGetFromPHR: Seq[Int]     = (0 until maxUpdateNum).map(info.HistoryLength - _ - 1)
-  def oldestBitPosInFolded:  Seq[Int]     = oldestBitToGetFromPHR.map(_ % info.FoldedLength)
-  def oldestBitWrapAround:   Seq[Boolean] = oldestBitToGetFromPHR.map(_ / info.FoldedLength > 0)
-  def oldestBitStart:        Int          = oldestBitPosInFolded.head
+  def updateFolded(evictedBits: UInt, pathHashBits: UInt): UInt = {
+    val historyLen = info.HistoryLength
+    val foldedWidth = info.FoldedLength
+    val evictedBitCount = math.min(Shamt, historyLen)
+    require(evictedBits.getWidth == evictedBitCount)
+    require(pathHashBits.getWidth == HashWidth)
 
-  def getOldestBitFromGhr(phr: Vec[Bool], histPtr: PHRPtr): Seq[Bool] =
-    // TODO: wrap inc for histPtr value
-    oldestBitToGetFromPHR.map(i => phr(i))
-
-  // slow path, read bits from phr
-  def update(phr: Vec[Bool], histPtr: PHRPtr, hashHigh: UInt, num: Int, shiftBits: UInt): PHRFoldedHistory = {
-    val oldestBits = VecInit(getOldestBitFromGhr(phr, histPtr))
-    update(oldestBits, num, shiftBits, hashHigh)
+    // 先旋转旧折叠值，再异或掉移出该表窗口的位在旋转后的贡献。
+    val evictedFoldOffset = (historyLen - evictedBitCount + Shamt) % foldedWidth
+    val foldedEvictedBits = XorFold(evictedBits, foldedWidth).rotateLeft(evictedFoldOffset)
+    val foldedPathHash = XorFold(pathHashBits, inWidth = math.min(historyLen, HashWidth), outWidth = foldedWidth)
+    foldedHist.rotateLeft(Shamt % foldedWidth) ^ foldedEvictedBits ^ foldedPathHash
   }
-*/
-
-/*
-  def foldFromPHR(logicalPHR: UInt): PHRFoldedHistory= {
-    require(logicalPHR.getWidth == MaxHistLens)
-    val res = Wire(new PHRFoldedHistory)
-    res.foldedHist:= computeFolded(logicalPHR, info.FoldedLength, FoldHistoryLength)
-
-    res
-  }
-
-  def update(logicalPHR: UInt, hash: UInt): PHRFoldedHistory = {
-    require(hash.getWidth == HashWidth)
-    require(logicalPHR.getWidth == MaxHistLens)
-
-    def needOldestBits: Boolean = HistoryLength > FoldedLength
-
-    val res = Wire(new PHRFoldedHistory)
-    val newFoldedHist = if(needOldestBits){
-      val res = Wire(Vec(FoldedLength, Bool()))
-
-      (0 until RemainChunks).foreach{ i =>
-        res(i+Shamt) := foldedHist(i)
-      }
-
-      (0 until Shamt).foreach{ i =>
-        //res(i) := evictedBits(i)
-      }
-      res.asUInt
-    }else{
-      Cat(foldedHist(FoldedLength-1, Shamt), 0.U(Shamt.W))
-    }
-
-    val hashFolded = computeFolded(hash, FoldedLength, HistoryLength)
-    res.foldedHist := newFoldedHist ^ hashFolded
-    res
-  }
-  */
 }
 
-
-class PHRAllFoldedHistories extends PHRBundle{
-  val allHist = MixedVec(AllFoldedHistoryInfo.toSeq.sortBy(_.asTuple).map{ flodInfo =>
-    implicit val info = flodInfo
+class PHRAllFoldedHistories extends PHRBundle {
+  val allHist = MixedVec(AllFoldedHistoryInfo.toSeq.sortBy(_.asTuple).map { implicit info =>
     new PHRFoldedHistory
   })
 
-  // 匹配
   def getHistWithInfo(info: FoldedHistoryInfo): PHRFoldedHistory = {
-    val selected = this.allHist.filter(_.foldInfo.equals(info))
+    val selected = allHist.filter(_.foldInfo == info)
     require(selected.length == 1)
     selected.head
   }
 
-  def update(logicalPHR: UInt, hash: UInt): PHRAllFoldedHistories = {
-    require(hash.getWidth == HashWidth)
-    require(logicalPHR.getWidth == MaxHistLens)
-    val res = Wire(new PHRAllFoldedHistories)
-    /*
-    for (i <- res.allHist.indices) {
-      res.allHist(i) := this.allHist(i).update(logicalPHR, hash)
+  def foldFromPHR(logicalPHR: UInt): PHRAllFoldedHistories = {
+    val result = Wire(new PHRAllFoldedHistories)
+    result.allHist.foreach { hist =>
+      hist.foldedHist := hist.foldFromPHR(logicalPHR)
     }
-    */
-    res
+    result
   }
-/*
-  def display(cond: Bool): Unit =
-    for (h <- hist) {
-      XSDebug(
-        cond,
-        p"hist len ${h.info.HistoryLength}, folded len ${h.info.FoldedLength}, value ${Binary(h.foldedHist)}\n"
-      )
+
+  def updateFolded(logicalPHR: UInt, pathHashBits: UInt): PHRAllFoldedHistories = {
+    require(logicalPHR.getWidth == MaxHistoryBits)
+    val result = Wire(new PHRAllFoldedHistories)
+    for ((currentFold, nextFold) <- allHist.zip(result.allHist)) {
+      val historyLen = currentFold.foldInfo.HistoryLength
+      val evictedBits = logicalPHR(historyLen - 1, math.max(0, historyLen - Shamt))
+      nextFold.foldedHist := currentFold.updateFolded(evictedBits, pathHashBits)
     }
-*/
+    result
+  }
 }

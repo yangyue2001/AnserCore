@@ -1,100 +1,86 @@
 package ansercore.frontend.bpu.phr
 
 import chisel3._
-import chisel3.util._
-import scala.math.min
-import utils.Rota
+import chisel3.util.{Cat, Mux1H}
+import utils.{Rota, XorFold}
 
 trait PHRHelper {
   this: HasPHRParameters =>
-// 没毛
+
   def pathHash(startPC: UInt, target: UInt): UInt = {
     require(startPC.getWidth == pcWidth)
     require(target.getWidth == pcWidth)
-    // 保存的 PC 已经去掉字节地址 bit 0。再丢掉最低位，和 target 对齐后异或。
-    val pcPart = startPC(HashWidth, 1)
-    val targetPart = target(HashWidth, 1)
-    require(pcPart.getWidth == HashWidth)
-    require(targetPart.getWidth == HashWidth)
-    pcPart ^ targetPart
+    require(HashWidth < pcWidth)
+    // 两个输入都已去掉字节地址 bit 0，再跳过各自的 bit 0。
+    startPC(HashWidth, 1) ^ target(HashWidth, 1)
   }
 
-/*
-  def readLogical(phr: Vec[UInt], ptr: PHRPtr): UInt = {
-    require(phr.length == HistoryChunks)
-    require(phr.head.getWidth == Shamt)
-    val read = Wire(Vec(MaxHistChunks, UInt(Shamt.W)))
-    (0 until MaxHistChunks).foreach { index =>
-      val phrRota = Rota(phr, i+1, Rota.Right)
-      read(i) := phrRota(ptr.value)
+  def readLogical(phrRing: Vec[UInt], nextWritePtr: PHRPtr): UInt = {
+    require(phrRing.length == RingChunks)
+    require(phrRing.head.getWidth == Shamt)
+    require(nextWritePtr.entries == RingChunks)
+    // nextWritePtr 指向下一写槽。chunk 0 取 nextWritePtr 前一槽，放在逻辑历史的最低位。
+    val chunksByAge = VecInit((0 until LogicalHistoryChunks).map { age =>
+      Rota(phrRing, age + 1, Rota.Right)(nextWritePtr.value)
+    })
+    chunksByAge.asUInt(MaxHistoryBits - 1, 0)
+  }
+
+  def computeFolded(logicalPHR: UInt, foldedLen: Int, histLen: Int): UInt = {
+    require(logicalPHR.getWidth == MaxHistoryBits)
+    require(foldedLen <= MaxHistoryBits)
+    require(histLen <= MaxHistoryBits)
+    XorFold(logicalPHR, inWidth = histLen, outWidth = foldedLen)
+  }
+
+  // savedLowChunks(0) 保存下一写槽前一槽，在 taken 写回之前取样。
+  def captureMeta(logicalPHR: UInt, nextWritePtr: PHRPtr): PHRMeta = {
+    require(logicalPHR.getWidth == MaxHistoryBits)
+    val checkpoint = Wire(new PHRMeta)
+    checkpoint.nextWritePtr := nextWritePtr
+    for (age <- checkpoint.savedLowChunks.indices) {
+      checkpoint.savedLowChunks(age) := logicalPHR((age + 1) * Shamt - 1, age * Shamt)
     }
-    read.asUInt
+    checkpoint
   }
 
-  def computeFolded(bits: UInt, foldedLen: Int, histLen: Int): UInt = {
-    require(bits.getWidth >= histLen)
-    require(histLen > 0 && foldedLen > 0 && foldedLen <= histLen)
-    val history = bits(histLen - 1, 0)
-    val nChunks = (histLen + foldedLen - 1) / foldedLen
-    val chunks = (0 until nChunks).map { index =>
-      val lo = index * foldedLen
-      val hi = min((index + 1) * foldedLen, histLen) - 1
-      val part = history(hi, lo)
-      if (part.getWidth == foldedLen) part else Cat(0.U((foldedLen - part.getWidth).W), part)
+  def readLogicalAtMeta(phrRing: Vec[UInt], checkpoint: PHRMeta): UInt = {
+    val historyAtSavedPtr = readLogical(phrRing, checkpoint.nextWritePtr)
+    val savedBitCount = RemainChunks * Shamt
+    if (savedBitCount == 0) historyAtSavedPtr
+    else Cat(historyAtSavedPtr(MaxHistoryBits - 1, savedBitCount), checkpoint.savedLowChunks.asUInt)
+  }
+
+  // 从 nextWritePtr 开始往回写，hash 的低位 chunk 写入下一写槽。
+  def advanceTaken(checkpoint: PHRMeta, pathHashBits: UInt): Vec[UInt] = {
+    require(pathHashBits.getWidth == HashWidth)
+    val hashChunks = pathHashBits.asTypeOf(Vec(HashChunks, UInt(Shamt.W)))
+    val takenWriteChunks = Wire(chiselTypeOf(hashChunks))
+    takenWriteChunks(0) := hashChunks(0)
+    for (chunkIndex <- 1 until HashChunks) {
+      takenWriteChunks(chunkIndex) := checkpoint.savedLowChunks(chunkIndex - 1) ^ hashChunks(chunkIndex)
     }
-    chunks.reduce(_ ^ _)
+    takenWriteChunks
   }
 
-  def foldAll(logical: UInt): PHRAllFoldedHistories = {
-    require(logical.getWidth == MaxHistLens)
-    val folded = Wire(new PHRAllFoldedHistories)
-    folded.allHist.foreach { hist =>
-      val info = hist.foldInfo
-      hist.foldedHist := computeFolded(logical, info.FoldedLength, info.HistoryLength)
+  // 以 checkpoint 为写入基准，taken 时同时混入路径 hash。
+  def restoreOrAdvance(phrRing: Vec[UInt], checkpoint: PHRMeta, taken: Bool, pathHashBits: UInt): Vec[UInt] = {
+    val takenWriteChunks = advanceTaken(checkpoint, pathHashBits)
+
+    val chunkWriteData = takenWriteChunks(0) +: (1 until HashChunks).map { chunkIndex =>
+      Mux(taken, takenWriteChunks(chunkIndex), checkpoint.savedLowChunks(chunkIndex - 1))
     }
-    folded
-  }
-
-  def foldedAt(mem: Vec[UInt], ptr: PHRPtr): PHRAllFoldedHistories = {
-    foldAll(readLogical(mem, ptr))
-  }
-
-  def holdPHR(mem: Vec[UInt], ptr: PHRPtr, folded: PHRAllFoldedHistories): PHRView = {
-    val view = Wire(new PHRView)
-    view.mem := mem
-    view.ptr := ptr
-    view.folded := folded
-    view
-  }
-
-  def updatePHR(mem: Vec[UInt], ptr: PHRPtr, hash: UInt): PHRView = {
-    require(hash.getWidth == HashWidth)
-    val hashChunks = hash.asTypeOf(Vec(PathHashChunks, UInt(Shamt.W)))
-    val writeSlot = (0 until PathHashChunks).map { chunk =>
-      // chunk 0 是 hash 的低位，也是最新的历史。
-      ptrPlus(ptr, PathHashChunks - 1 - chunk)
-    }
-    val nextMem = Wire(Vec(HistoryChunks, UInt(Shamt.W)))
-    (0 until HistoryChunks).foreach { slot =>
-      val slotIdx = slot.U(PtrWidth.W)
-      val hits = (0 until PathHashChunks).map { chunk =>
-        (writeSlot(chunk) === slotIdx) -> hashChunks(chunk)
+    val nextWritePtrOH = checkpoint.nextWritePtr.toOH
+    val nextPhrRing = WireInit(phrRing)
+    for (slot <- phrRing.indices) {
+      val chunkWriteEnables = (0 until HashChunks).map { chunkIndex =>
+        val chunkTargetsSlot = nextWritePtrOH((slot + chunkIndex) % RingChunks)
+        if (chunkIndex == 0) chunkTargetsSlot && taken else chunkTargetsSlot
       }
-      nextMem(slot) := MuxCase(mem(slot), hits)
+      when(VecInit(chunkWriteEnables).asUInt.orR) {
+        nextPhrRing(slot) := Mux1H(chunkWriteEnables, chunkWriteData)
+      }
     }
-    val nextPtr = ptr + PathHashChunks.U
-    val view = Wire(new PHRView)
-    view.mem := nextMem
-    view.ptr := nextPtr
-    view.folded := foldedAt(nextMem, nextPtr)
-    view
+    nextPhrRing
   }
-
-  // taken 为假只回到预测现场；为真则在该现场上写入纠正后的 path hash。
-  def applyOverride(mem: Vec[UInt], ptr: PHRPtr, taken: Bool, hash: UInt): PHRView = {
-    val restored = holdPHR(mem, ptr, foldedAt(mem, ptr))
-    val updated = updatePHR(mem, ptr, hash)
-    Mux(taken, updated.asUInt, restored.asUInt).asTypeOf(new PHRView)
-  }
-  */
 }
