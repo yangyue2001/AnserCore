@@ -32,5 +32,6 @@ class Difftest final : public DpiModule {
 
 void register_difftest_options(OptionSet& options);
 std::unique_ptr<DpiModule> create_difftest();
+Difftest* current_difftest();
 
 #endif

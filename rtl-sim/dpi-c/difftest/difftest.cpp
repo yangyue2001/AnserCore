@@ -96,6 +96,8 @@ Difftest::~Difftest() {
   }
 }
 
+Difftest* current_difftest() { return current; }
+
 void Difftest::copy_to_ref(const IsaState& dut) {
   IsaState image = dut;
   ref_->regcpy(&image, DIFFTEST_TO_REF);

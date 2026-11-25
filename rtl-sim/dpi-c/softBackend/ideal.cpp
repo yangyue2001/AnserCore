@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 
+#include "dpi-c/difftest/difftest.h"
 #include "dpi-c/soft_clint/clint_dpi.h"
 #include "dpi-c/soft_plic/plic_dpi.h"
 #include "dpi-c/soft_uart/uart_dpi.h"
@@ -143,6 +144,9 @@ StepResult SoftBackend::step(uint64_t pc, uint32_t inst,
   StepResult step_result;
   const uint64_t interrupt = pending_interrupt(hart_);
   if (interrupt) {
+    if (auto* difftest = current_difftest()) {
+      difftest->set_irq_lines(hart_.hw_msip, hart_.hw_mtip, hart_.hw_meip, hart_.hw_seip);
+    }
     hart_.pc = ideal_raise(&hart_, interrupt, 0);
     step_result.flush = true;
     return step_result;
