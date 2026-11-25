@@ -1,6 +1,7 @@
 #ifndef SIM_SESSION_SESSION_H
 #define SIM_SESSION_SESSION_H
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -20,7 +21,7 @@ class Session {
   explicit Session(int argc, char** argv);
   ~Session();
 
-  void run();
+  void run(std::atomic<unsigned int>& interrupt_count);
   void finish();
   SessionState state() const { return state_; }
 

@@ -1,5 +1,7 @@
 #include "session/session.h"
 
+#include <unistd.h>
+
 #include <cinttypes>
 #include <cstdio>
 
@@ -41,7 +43,9 @@ void session_progress() {
   }
 }
 
-void Session::run() {
+void Session::run(std::atomic<unsigned int>& interrupt_count) {
+  const pid_t parent_pid = getpid();
+  bool child_interrupt_seen = false;
   state_ = SessionState::kRunning;
   while (!platform_->get_finsh() && state_ == SessionState::kRunning) {
     if (commit_timeout_ != 0) {
@@ -52,6 +56,19 @@ void Session::run() {
       if (!service->on_posedge()) {
         state_ = SessionState::kError;
         break;
+      }
+    }
+    const unsigned int interrupts =
+        interrupt_count.exchange(0, std::memory_order_relaxed);
+    if (interrupts != 0) {
+      if (getpid() == parent_pid) {
+        std::fprintf(stderr, "simulation interrupted by Ctrl+C\n");
+        state_ = SessionState::kError;
+      } else if (child_interrupt_seen || interrupts > 1) {
+        std::fprintf(stderr, "LightSSS replay interrupted by Ctrl+C\n");
+        state_ = SessionState::kError;
+      } else {
+        child_interrupt_seen = true;
       }
     }
     if (commit_timeout_ != 0 && idle_ >= commit_timeout_) {
