@@ -103,6 +103,10 @@ void Difftest::copy_to_ref(const IsaState& dut) {
 
 void Difftest::exec(uint64_t n) { ref_->exec(n); }
 
+void Difftest::set_irq_lines(bool hw_msip, bool hw_mtip, bool hw_meip, bool hw_seip) {
+  ref_->set_irq_lines(hw_msip, hw_mtip, hw_meip, hw_seip);
+}
+
 void Difftest::isa_compare(const IsaState& dut) {
   IsaState ref{};
   ref_->regcpy(&ref, DIFFTEST_TO_DUT);

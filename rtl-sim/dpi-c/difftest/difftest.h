@@ -23,6 +23,7 @@ class Difftest final : public DpiModule {
   void isa_compare(const IsaState& dut);
   void copy_to_ref(const IsaState& dut);
   void exec(uint64_t n);
+  void set_irq_lines(bool hw_msip, bool hw_mtip, bool hw_meip, bool hw_seip);
 
  private:
   DifftestConfig config_;

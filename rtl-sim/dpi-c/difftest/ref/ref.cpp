@@ -29,7 +29,8 @@ RefLibrary::RefLibrary(const std::string& path)
       memcpy_(nullptr),
       regcpy_(nullptr),
       exec_(nullptr),
-      raise_trap_(nullptr) {
+      raise_trap_(nullptr),
+      set_irq_lines_(nullptr) {
   if (path.empty()) {
     throw std::runtime_error("missing --difftest-ref");
   }
@@ -47,8 +48,10 @@ RefLibrary::RefLibrary(const std::string& path)
   exec_ = reinterpret_cast<void (*)(uint64_t)>(load_symbol(handle_, "difftest_exec"));
   raise_trap_ = reinterpret_cast<void (*)(uint64_t, uint64_t)>(
       load_symbol(handle_, "difftest_raise_trap"));
+  set_irq_lines_ = reinterpret_cast<void (*)(bool, bool, bool, bool)>(
+      load_symbol(handle_, "difftest_set_irq_lines"));
   if (init == nullptr || memcpy_ == nullptr || regcpy_ == nullptr ||
-      exec_ == nullptr || raise_trap_ == nullptr) {
+      exec_ == nullptr || raise_trap_ == nullptr || set_irq_lines_ == nullptr) {
     dlclose(handle_);
     handle_ = nullptr;
     throw std::runtime_error("failed to load difftest ref " + path);
@@ -74,4 +77,8 @@ void RefLibrary::exec(uint64_t n) { exec_(n); }
 
 void RefLibrary::raise_trap(uint64_t cause, uint64_t tval) {
   raise_trap_(cause, tval);
+}
+
+void RefLibrary::set_irq_lines(bool hw_msip, bool hw_mtip, bool hw_meip, bool hw_seip) {
+  set_irq_lines_(hw_msip, hw_mtip, hw_meip, hw_seip);
 }

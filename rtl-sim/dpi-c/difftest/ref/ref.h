@@ -48,6 +48,7 @@ class RefLibrary {
   void regcpy(IsaState* state, bool direction);
   void exec(uint64_t n);
   void raise_trap(uint64_t cause, uint64_t tval);
+  void set_irq_lines(bool hw_msip, bool hw_mtip, bool hw_meip, bool hw_seip);
 
  private:
   void* handle_;
@@ -55,6 +56,7 @@ class RefLibrary {
   void (*regcpy_)(void*, bool);
   void (*exec_)(uint64_t);
   void (*raise_trap_)(uint64_t, uint64_t);
+  void (*set_irq_lines_)(bool, bool, bool, bool);
 };
 
 #endif

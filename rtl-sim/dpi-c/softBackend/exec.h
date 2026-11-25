@@ -63,13 +63,21 @@ struct Reservation {
   uint8_t len;
 };
 
+enum Irq : unsigned { kSsi = 1, kMsi = 3, kSti = 5, kMti = 7, kSei = 9, kMei = 11 };
+
 // Architectural state of one hart.
 struct IdealHart {
   Gpr gpr{};
   Fpr fpr{};
   Csr csr{};
-  uint64_t device_mip = 0;
-  uint64_t mip() const { return csr.mip | device_mip; }
+  bool hw_msip = false;
+  bool hw_mtip = false;
+  bool hw_meip = false;
+  bool hw_seip = false;
+  uint64_t mip() const {
+    return csr.mip | (uint64_t{hw_msip} << kMsi) | (uint64_t{hw_mtip} << kMti) |
+           (uint64_t{hw_meip} << kMei) | (uint64_t{hw_seip} << kSei);
+  }
   uint64_t pc = 0;
   unsigned char priv = 3;
   Reservation lr{};
@@ -91,7 +99,6 @@ constexpr uint64_t kExcLoadPage = 13;
 constexpr uint64_t kExcStorePage = 15;
 
 constexpr uint64_t kInterrupt = 1ull << 63;
-enum Irq : unsigned { kSsi = 1, kMsi = 3, kSti = 5, kMti = 7, kSei = 9, kMei = 11 };
 
 constexpr uint64_t kMstatusSie = 1ull << 1;
 constexpr uint64_t kMstatusMie = 1ull << 3;

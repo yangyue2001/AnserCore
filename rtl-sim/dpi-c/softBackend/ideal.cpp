@@ -4,11 +4,11 @@
 #include <cstdio>
 #include <cstdlib>
 
-#include "session/options.h"
-#include "session/session.h"
 #include "dpi-c/soft_clint/clint_dpi.h"
 #include "dpi-c/soft_plic/plic_dpi.h"
 #include "dpi-c/soft_uart/uart_dpi.h"
+#include "session/options.h"
+#include "session/session.h"
 
 namespace {
 
@@ -17,28 +17,31 @@ constexpr unsigned kUartSource = 10;
 constexpr unsigned kMachineContext = 0;
 constexpr unsigned kSupervisorContext = 1;
 
-uint64_t update_devices() {
+void update_devices(IdealHart &hart) {
   uart_update();
   clint_update();
-  if (uart_irq_pending()) plic_set_source(kUartSource);
+  if (uart_irq_pending())
+    plic_set_source(kUartSource);
   plic_update();
-  return (uint64_t{clint_software_pending(0)} << kMsi) |
-         (uint64_t{clint_timer_pending(0)} << kMti) |
-         (uint64_t{plic_irq_pending(kMachineContext)} << kMei) |
-         (uint64_t{plic_irq_pending(kSupervisorContext)} << kSei);
+  hart.hw_msip = clint_software_pending(0);
+  hart.hw_mtip = clint_timer_pending(0);
+  hart.hw_meip = plic_irq_pending(kMachineContext);
+  hart.hw_seip = plic_irq_pending(kSupervisorContext);
 }
 
-uint64_t pending_interrupt(const IdealHart& hart) {
+uint64_t pending_interrupt(const IdealHart &hart) {
   const uint64_t pending = hart.mip() & hart.csr.mie;
   uint64_t eligible = 0;
   if (hart.priv < 3 || (hart.csr.mstatus & kMstatusMie)) {
     eligible = pending & ~hart.csr.mideleg;
   }
-  if (!eligible && (hart.priv == 0 || (hart.priv == 1 && (hart.csr.mstatus & kMstatusSie)))) {
+  if (!eligible && (hart.priv == 0 ||
+                    (hart.priv == 1 && (hart.csr.mstatus & kMstatusSie)))) {
     eligible = pending & hart.csr.mideleg;
   }
   for (unsigned code : {kMei, kMsi, kMti, kSei, kSsi, kSti}) {
-    if (eligible & (1ull << code)) return kInterrupt | code;
+    if (eligible & (1ull << code))
+      return kInterrupt | code;
   }
   return 0;
 }
@@ -48,7 +51,7 @@ struct IdealConfig {
 };
 
 IdealConfig config;
-SoftBackend* current = nullptr;
+SoftBackend *current = nullptr;
 
 bool same_inst(uint32_t dut, uint32_t mem) {
   if ((mem & 0x3u) != 0x3u) {
@@ -57,7 +60,7 @@ bool same_inst(uint32_t dut, uint32_t mem) {
   return dut == mem;
 }
 
-}  // namespace
+} // namespace
 
 SoftBackend::SoftBackend() {
   reset();
@@ -78,8 +81,8 @@ void SoftBackend::reset() {
   csr_init(hart_);
 }
 
-bool SoftBackend::decode(ExecContext* ctx, uint32_t raw,
-                         IdealDecoded* decoded) {
+bool SoftBackend::decode(ExecContext *ctx, uint32_t raw,
+                         IdealDecoded *decoded) {
   uint32_t widened = 0;
   int len = ideal_widen(raw, &widened);
   if (len == 0 || !ideal_decode(widened, decoded) || decoded->exec == nullptr) {
@@ -130,12 +133,13 @@ StepResult SoftBackend::step(uint64_t pc, uint32_t inst,
                              unsigned char access_fault) {
   if (pc != hart_.pc) {
     std::fprintf(stderr,
-                 "softbackend pc mismatch: pc=0x%" PRIx64 " hart=0x%" PRIx64 "\n",
+                 "softbackend pc mismatch: pc=0x%" PRIx64 " hart=0x%" PRIx64
+                 "\n",
                  pc, hart_.pc);
     session_fail();
     return {};
   }
-  hart_.device_mip = update_devices();
+  update_devices(hart_);
   StepResult step_result;
   const uint64_t interrupt = pending_interrupt(hart_);
   if (interrupt) {
@@ -200,7 +204,7 @@ StepResult SoftBackend::step(uint64_t pc, uint32_t inst,
   return step_result;
 }
 
-void register_ideal_options(OptionSet& options) {
+void register_ideal_options(OptionSet &options) {
   options.add("ideal", &config.enable, "enable the soft backend");
 }
 
@@ -211,13 +215,12 @@ std::unique_ptr<DpiModule> create_ideal() {
   return std::make_unique<SoftBackend>();
 }
 
-extern "C" void ideal_backend_inst(uint64_t pc, unsigned int inst,
-                                   unsigned char page_fault,
-                                   unsigned char access_fault,
-                                   unsigned char* taken, uint64_t* target,
-                                   uint64_t* gpr, uint64_t* fpr, uint64_t* csr,
-                                   uint64_t* state_pc, unsigned char* mmio,
-                                   unsigned char* flush, unsigned char* fencei) {
+extern "C" void
+ideal_backend_inst(uint64_t pc, unsigned int inst, unsigned char page_fault,
+                   unsigned char access_fault, unsigned char *taken,
+                   uint64_t *target, uint64_t *gpr, uint64_t *fpr,
+                   uint64_t *csr, uint64_t *state_pc, unsigned char *mmio,
+                   unsigned char *flush, unsigned char *fencei) {
   if (current == nullptr) {
     std::fprintf(stderr, "ideal_backend_inst called without --ideal\n");
     std::abort();
