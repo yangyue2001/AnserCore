@@ -60,7 +60,7 @@ trait HasITTAGEParameters extends HasBPUParameters {
   def RegionNums:     Int     = ittageParameters.numRegionWays
   def RegionIdxWidth: Int = log2Ceil(RegionNums)
   def RegionReplacement: String = ittageParameters.regionReplacement
-  def RegionWidth:     Int    = pcWidth - TargetOffsetWidth
+  def RegionWidth:     Int    = PCWidth - TargetOffsetWidth
 
   //per table parameters
   def NumSets(implicit info: TAGETableInfo): Int = info.numSets
@@ -70,5 +70,5 @@ trait HasITTAGEParameters extends HasBPUParameters {
 
   //requre
   require(RegionWidth > 0, "region width must be positive")
-  require(pcWidth == RegionWidth + TargetOffsetWidth)
+  require(PCWidth == RegionWidth + TargetOffsetWidth)
 }

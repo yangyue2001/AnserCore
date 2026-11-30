@@ -1,7 +1,6 @@
 package ansercore.frontend.bpu.ittage
 
 import chisel3._
-import chisel3.experimental.BundleLiterals._
 import chisel3.util._
 import utils.Mux1H
 import utils.SinglePortSRAMTemplate
@@ -26,22 +25,12 @@ class ITTAGETable(implicit info: TAGETableInfo) extends ITTAGEModule with ITTAGE
   val trainWriteReqValid = io.trainWriteReq.valid
   val trainWriteReq = io.trainWriteReq.bits
 
-  val resetEntry = (new ITTAGEEntry).Lit(
-    _.ctr.value -> 0.U(ConfidenceCtrWidth.W),
-    _.tag -> 0.U(TagWidth.W),
-    _.pointer -> 0.U(RegionIdxWidth.W),
-    _.useful.value -> 0.U(UsefulCtrWidth.W),
-    _.offset -> 0.U(TargetOffsetWidth.W),
-    _.usePCRegion -> false.B,
-  )
-
   val entrySram = Seq.tabulate(NumBanks, NumWays) { (_, _) =>
     Module(new SinglePortSRAMTemplate(
       gen = new ITTAGEEntry,
       set = NumSets,
       shouldReset = true,
       holdRead = true,
-      resetValue = Some(resetEntry),
     ))
   }
 
@@ -69,13 +58,8 @@ class ITTAGETable(implicit info: TAGETableInfo) extends ITTAGEModule with ITTAGE
     bank.map(_.io.rdata)
   }
 
-  if (NumWays == 1) {
-    assignBankRead(Seq(io.readResp.entry.get), readData, predictReadReq.bankMask, predictReadReqValid)
-    assignBankRead(Seq(io.trainReadResp.entry.get), readData, trainReadReq.bankMask, trainReadReqValid)
-  } else {
-    assignBankRead(io.readResp.entries.get, readData, predictReadReq.bankMask, predictReadReqValid)
-    assignBankRead(io.trainReadResp.entries.get, readData, trainReadReq.bankMask, trainReadReqValid)
-  }
+  assignBankRead(io.readResp.byWay, readData, predictReadReq.bankMask, predictReadReqValid)
+  assignBankRead(io.trainReadResp.byWay, readData, trainReadReq.bankMask, trainReadReqValid)
 
   io.resetDown := entrySram(0)(0).io.resetDown.get
 }
