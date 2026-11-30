@@ -8,87 +8,130 @@ import utils.LowPriorityOH
 
 class FTB extends FTBModule with FTBHelper with FrontendHelper {
   class FTBIO extends FTBBundle {
-    val s1Fire = Input(Bool())
-    val s2PC = Input(UInt(pcWidth.W))
-    val predictReq = Flipped(Decoupled(new FTBPredReq))
-    val prediction = Output(new FTBPrediction)
-    val meta = Output(new FTBMeta)
+    val s1PredictFire = Input(Bool())
+    val s2PredictPC = Input(UInt(PCWidth.W))
+    val s0PredictReq = Flipped(Decoupled(new FTBPredReq))
+    val s2PredictResult = Output(new FTBPrediction)
+    val s2PredictMeta = Output(new FTBSlots)
     val resetDown = Output(Bool())
     val ftbTrain = Flipped(Decoupled(new FTBTrain))
   }
 
   val io = IO(new FTBIO)
 
-  val s1Fire = io.s1Fire
-  val s2PC = io.s2PC
-  val predictReqValid = io.predictReq.valid
-  val predictReq = io.predictReq.bits
-
   val storage = Module(new FTBStorage)
 
+//----------------------train s0: 接受更新请求并发起 SRAM 读------------//
+  val s0TrainReady = Wire(Bool())
+  val s0TrainReq = io.ftbTrain.bits
+  val s0TrainValid = io.ftbTrain.valid
+  val s0TrainBlock = s0TrainReq.fetchBlock
+  val s0TrainPC = s0TrainBlock.startPC
+  val s0TrainBank = getBankMask(s0TrainPC)
+  val s0TrainSetIdx = getSetIndex(s0TrainPC)
+  // 每次握手都占用一次读端口。清表期间或 S2 写同 bank 时，S0 等待。
+  val s0TrainFire = io.ftbTrain.fire
+  val s0TrainSlots = insertSlot(s0TrainReq.meta, s0TrainBlock)
+  storage.io.trainReadReq.valid := s0TrainFire
+  storage.io.trainReadReq.bits.bankMask := s0TrainBank
+  storage.io.trainReadReq.bits.setIdx := s0TrainSetIdx
+
+
+//----------------------train s1: 接收同步读响应-------------------------//
+  // S0 发读后的下一拍，各 way 的读数与这笔请求的地址字段、待写槽对齐。
+  val s1TrainValid = RegNext(s0TrainFire, false.B)
+  val s1TrainBank = RegEnable(s0TrainBank, s0TrainFire)
+  val s1TrainSetIdx = RegEnable(s0TrainSetIdx, s0TrainFire)
+  val s1TrainTag = RegEnable(getTag(s0TrainPC), s0TrainFire)
+  val s1TrainSlots = RegEnable(s0TrainSlots, s0TrainFire)
+  val s1TrainEntries = storage.io.trainReadResp.byWay
+
+//----------------------train s2: 比 tag、选 way、写回------------------//
+  // S1 有效时在时钟沿锁存全部读数、地址字段和待写槽。
+  val s2TrainValid = RegNext(s1TrainValid, false.B)
+  val s2TrainSlots = RegEnable(s1TrainSlots, s1TrainValid)
+  val s2TrainEntries = s1TrainEntries.map(RegEnable(_, s1TrainValid))
+  val s2TrainBank = RegEnable(s1TrainBank, s1TrainValid)
+  val s2TrainSetIdx = RegEnable(s1TrainSetIdx, s1TrainValid)
+  val s2TrainTag = RegEnable(s1TrainTag, s1TrainValid)
+  s0TrainReady := !(s2TrainValid && s2TrainBank === s0TrainBank)
+
+  // SRAM 返回的旧项用于判命中和选路。写入的数据来自 S0 准备的槽。
+  storage.io.trainWriteReq.valid := s2TrainValid
+  storage.io.trainWriteReq.bits.bankMask := s2TrainBank
+  storage.io.trainWriteReq.bits.setIdx := s2TrainSetIdx
+  storage.io.trainWriteReq.bits.entry.tag := s2TrainTag
+  storage.io.trainWriteReq.bits.entry.brSlot := s2TrainSlots.brSlot
+  storage.io.trainWriteReq.bits.entry.tailSlot := s2TrainSlots.tailSlot
+
+  if (NumWays > 1) {
+    val s2TrainUsed = VecInit(s2TrainEntries.map(_.occupied)).asUInt
+    val s2TrainHits = VecInit(s2TrainEntries.map(e => e.occupied && e.tag === s2TrainTag)).asUInt
+    when(s2TrainValid) {
+      assert(PopCount(s2TrainHits) <= 1.U, "FTB training tag matched multiple ways")
+    }
+    val randomReplacement = ftbParameters.replacement.equalsIgnoreCase("random")
+    val s2TrainSetOrdinal = if (NumBanks == 1) s2TrainSetIdx else Cat(s2TrainSetIdx, OHToUInt(s2TrainBank))
+    val policies =
+      Seq.fill(if (randomReplacement) 1 else NumBanks * NumSets)(Replacement)
+    val s2TrainVictimWayOH =
+      if (randomReplacement) policies.head.getReplaceWayOH
+      else VecInit(policies.map(_.getReplaceWayOH))(s2TrainSetOrdinal)
+    // 命中选命中路；分配先选空路，组满时用替换策略。
+    val s2TrainWriteWayOH = Mux(s2TrainHits.orR, s2TrainHits,
+      Mux(s2TrainUsed.andR, s2TrainVictimWayOH, LowPriorityOH(~s2TrainUsed)))
+    storage.io.trainWriteReq.bits.wayOH.get := s2TrainWriteWayOH
+
+    if (!randomReplacement) {
+      policies.zipWithIndex.foreach { case (policy, idx) =>
+        when(s2TrainValid && s2TrainSetOrdinal === idx.U) { policy.update(s2TrainWriteWayOH) }
+      }
+    }
+  }
+
 //----------------------predict s0------------------------------------//
-  val readBankMask = getBankMask(predictReq.pc)
-  storage.io.readReq.valid := predictReqValid
-  storage.io.readReq.bits.bankMask := readBankMask
-  storage.io.readReq.bits.setIdx := getSetIndex(predictReq.pc)
+  val s0PredictPC = io.s0PredictReq.bits.pc
+  val s0PredictBank = getBankMask(s0PredictPC)
+  // 预测等到复位清表完成。同 bank 的 S0 训练读和 S2 实际写回占用本拍端口。
+  val s0PredictTrainS0BankConflict = s0TrainValid && (s0PredictBank === s0TrainBank)
+  val s0PredictTrainS2BankConflict = s2TrainValid && (s0PredictBank === s2TrainBank)
+  val s0PredictReady = !(s0PredictTrainS0BankConflict || s0PredictTrainS2BankConflict)
+  val s0PredictFire = io.s0PredictReq.fire
+  storage.io.predictReadReq.valid := s0PredictFire
+  storage.io.predictReadReq.bits.bankMask := s0PredictBank
+  storage.io.predictReadReq.bits.setIdx := getSetIndex(s0PredictPC)
 
 //----------------------predict s1------------------------------------//
-  // s1 是 SRAM 读出。s1Fire 才把这拍读数打进 s2。
-  val s1Entries = if (NumWays == 1) {
-    Seq(storage.io.readResp.entry.get)
-  } else {
-    storage.io.readResp.entries.get
-  }
+  val s1PredictEntries = storage.io.predictReadResp.byWay
 
 //----------------------predict s2------------------------------------//
-  val s2Entries = s1Entries.map(entry => RegEnable(entry, s1Fire))
-  val pcTag = getTag(s2PC)
-  require(pcTag.getWidth == TagWidth)
-
-  // 1 way 只比这一条 tag。多 way 取编号最低的路。没有命中时 entry 为 0。
-  val s2Entry = if (NumWays == 1) {
-    val entry = s2Entries.head
-    Mux(entry.tag === pcTag, entry, 0.U.asTypeOf(new FTBEntry))
+  val s2PredictEntries = s1PredictEntries.map(RegEnable(_, io.s1PredictFire))
+  val s2PredictPC = io.s2PredictPC
+  val s2PredictTag = getTag(s2PredictPC)
+  val s2PredictHits = s2PredictEntries.map(e => e.occupied && e.tag === s2PredictTag)
+  val s2PredictEntry = if (NumWays == 1) {
+    Mux(s2PredictHits.head, s2PredictEntries.head, 0.U.asTypeOf(new FTBEntry))
   } else {
-    val wayHit = s2Entries.map(entry => entry.tag === pcTag)
-    Mux1H(LowPriorityOH(wayHit), s2Entries)
+    Mux1H(s2PredictHits, s2PredictEntries)
   }
 
-  val branchSlot = s2Entry.brSlot
-  val tailSlot = s2Entry.tailSlot
-  val tailCondTarget = getTarget(s2PC, tailSlot.tarStat, tailSlot.lower(11, 0))
-  val tailDirectTarget = getTarget(s2PC, tailSlot.tarStat, tailSlot.lower)
+  val s2PredictBrSlot = s2PredictEntry.brSlot
+  val s2PredictTailSlot = s2PredictEntry.tailSlot
+  val s2PredictTailCondTarget = getTarget(s2PredictPC, s2PredictTailSlot.tarStat, s2PredictTailSlot.lower(11, 0))
+  val s2PredictTailJumpTarget = getTarget(s2PredictPC, s2PredictTailSlot.tarStat, s2PredictTailSlot.lower)
+  val s2PredictResult = Wire(new FTBPrediction)
+  s2PredictResult.branchValid := s2PredictBrSlot.valid
+  s2PredictResult.branchOffset := s2PredictBrSlot.offset
+  s2PredictResult.branchTarget := getTarget(s2PredictPC, s2PredictBrSlot.tarStat, s2PredictBrSlot.lower)
+  s2PredictResult.tailCFIAttribute := s2PredictTailSlot.cfiAttribute
+  s2PredictResult.tailOffset := s2PredictTailSlot.offset
+  s2PredictResult.tailTarget := Mux(s2PredictTailSlot.cfiAttribute.isConditional, s2PredictTailCondTarget, s2PredictTailJumpTarget)
+  s2PredictResult.fallThroughOffset := Mux(s2PredictTailSlot.cfiAttribute.isNone, sequentialEndOffset(s2PredictPC), s2PredictTailSlot.offset)
 
-  val prediction = Wire(new FTBPrediction)
-  prediction.branchHit := branchSlot.valid
-  prediction.tailCFIAttribute := tailSlot.cfiAttribute
-  prediction.branchOffset := branchSlot.offset
-  prediction.tailOffset := tailSlot.offset
-  prediction.branchTarget := getTarget(s2PC, branchSlot.tarStat, branchSlot.lower)
-  prediction.tailTarget := Mux(tailSlot.cfiAttribute.isConditional, tailCondTarget, tailDirectTarget)
-  val tailHit = !tailSlot.cfiAttribute.isNone
-  val (sequentialTarget, sequentialOffset) = sequentialFetch(s2PC)
-
-  prediction.fallThroughTarget := Mux(
-    tailHit,
-    (s2PC + tailSlot.offset + 1.U)(pcWidth - 1, 0),
-    sequentialTarget,
-  )
-  prediction.fallThroughOffset := Mux(tailHit, tailSlot.offset, sequentialOffset)
-
-  io.prediction := prediction
-  val meta = Wire(new FTBMeta)
-  meta.brHit := prediction.branchHit
-  meta.brOffset := prediction.branchOffset
-  meta.tailHit := tailHit
-  meta.tailOffset := prediction.tailOffset
-  io.meta := meta
+  //output
+  io.s0PredictReq.ready := s0PredictReady
+  io.s2PredictMeta.brSlot := s2PredictBrSlot
+  io.s2PredictMeta.tailSlot := s2PredictTailSlot
+  io.ftbTrain.ready := s0TrainReady
   io.resetDown := storage.io.resetDown
-  io.predictReq.ready := true.B
-  // 训练这次不接，端口保持空闲。
-  io.ftbTrain.ready := true.B
-  storage.io.trainReadReq.valid := false.B
-  storage.io.trainReadReq.bits := 0.U.asTypeOf(storage.io.trainReadReq.bits)
-  storage.io.writeReq.valid := false.B
-  storage.io.writeReq.bits := 0.U.asTypeOf(storage.io.writeReq.bits)
 }

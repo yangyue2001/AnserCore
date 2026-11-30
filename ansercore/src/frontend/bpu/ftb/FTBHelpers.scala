@@ -3,13 +3,14 @@ package ansercore.frontend.bpu.ftb
 import chisel3._
 import chisel3.util._
 import utils.Mux1H
+import ansercore.frontend.{CFITypte, FetchBlock, RASAction}
 
 
 trait FTBHelper {
   this: HasFTBParameters =>
 
   def getBankMask(pc: UInt): UInt = {
-    require(pc.getWidth == pcWidth)
+    require(pc.getWidth == PCWidth)
     val mask = if (NumBanks == 1) {
       1.U(1.W)
     } else {
@@ -20,7 +21,7 @@ trait FTBHelper {
   }
 
   def getBankIndex(pc: UInt): UInt = {
-    require(pc.getWidth == pcWidth)
+    require(pc.getWidth == PCWidth)
     require(NumBanks > 1, "1 bank has no bank index")
     val bank = pc(BankIdxWidth - 1, 0)
     require(bank.getWidth == BankIdxWidth)
@@ -53,28 +54,63 @@ trait FTBHelper {
   }
 
   def getSetIndex(pc: UInt) :UInt ={
-    require(pc.getWidth == pcWidth)
+    require(pc.getWidth == PCWidth)
     pc(BankIdxWidth+SetIdxWidth-1, BankIdxWidth)
   }
 
   def getTag(pc: UInt) :UInt ={
-    require(pc.getWidth == pcWidth)
+    require(pc.getWidth == PCWidth)
     pc(SetIdxWidth+BankIdxWidth+TagWidth-1, SetIdxWidth+BankIdxWidth)
   }
 
-  def getTarget(pc: UInt, tarStat: UInt, lower: UInt): UInt = {
-    require(pc.getWidth == pcWidth)
+  // 将提交的出口插入按 offset 排序的两个槽。同位置覆盖，遇无条件跳转或第二个分支即截止。
+  def insertSlot(meta: FTBSlots, fetchBlock: FetchBlock): FTBSlots = {
+    val end = fetchBlock.end
+    val status = TargetStatus.fromBlock(fetchBlock)
+    val oldBr = meta.brSlot
+    val oldTail = meta.tailSlot
+    val conditional = end.cfiAttribute.isConditional
+
+    val newBrSlot = Wire(new BranchSlot)
+    newBrSlot.valid := conditional
+    newBrSlot.offset := end.endOffset
+    newBrSlot.lower := end.target(11, 0)
+    newBrSlot.tarStat := status
+
+    val newTailSlot = Wire(new TailSlot)
+    newTailSlot.cfiAttribute := end.cfiAttribute
+    newTailSlot.offset := end.endOffset
+    newTailSlot.lower := Mux(conditional, end.target(11, 0), end.target(19, 0))
+    newTailSlot.tarStat := status
+
+    val oldBrAsTail = Wire(new TailSlot)
+    oldBrAsTail.cfiAttribute.cfiType := CFITypte.conditional
+    oldBrAsTail.cfiAttribute.rasAction := RASAction.none
+    oldBrAsTail.offset := oldBr.offset
+    oldBrAsTail.lower := oldBr.lower
+    oldBrAsTail.tarStat := oldBr.tarStat
+
+    val useNewBr = conditional && (!oldBr.valid || end.endOffset <= oldBr.offset)
+    val useNewTail = end.cfiAttribute.isUnconditional || (oldBr.valid && end.endOffset > oldBr.offset)
+    val moveBrToTail = conditional && oldBr.valid && end.endOffset < oldBr.offset
+    val result = WireDefault(meta)
+
+    when(useNewBr){
+      result.brSlot := newBrSlot
+    }
+
+    when(moveBrToTail || useNewTail){
+      result.tailSlot := Mux(moveBrToTail, oldBrAsTail , newTailSlot)
+    }
+    result
+  }
+
+  def getTarget(pc: UInt, tarStat: TargetStatus.Type, lower: UInt): UInt = {
+    require(pc.getWidth == PCWidth)
     val lowerWidth = lower.getWidth
 
-    val pcHigh = pc(pcWidth-1, lowerWidth)
-    val plusOne  = (pcHigh + 1.U)
-    val minusOne = (pcHigh - 1.U)
-    val targetHigh = MuxLookup(tarStat, pcHigh)(Seq(
-      0.U -> pcHigh,
-      1.U -> plusOne,
-      2.U -> minusOne
-    ))
-    Cat(targetHigh, lower)
+    val pcHigh = pc(PCWidth-1, lowerWidth)
+    Cat(TargetStatus.targetHigh(tarStat, pcHigh), lower)
   }
 
 }

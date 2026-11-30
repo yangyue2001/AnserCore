@@ -7,22 +7,22 @@ import utils.SinglePortSRAMTemplate
 
 class FTBStorage extends FTBModule with FTBHelper {
   class FTBStorageIO extends FTBBundle {
-    val readReq = Flipped(Valid(new FTBReadReq))
+    val predictReadReq = Flipped(Valid(new FTBReadReq))
     val trainReadReq = Flipped(Valid(new FTBReadReq))
-    val writeReq = Flipped(Valid(new FTBWriteReq))
-    val readResp = Output(new FTBStorageResp)
+    val trainWriteReq = Flipped(Valid(new FTBWriteReq))
+    val predictReadResp = Output(new FTBStorageResp)
     val trainReadResp = Output(new FTBStorageResp)
     val resetDown = Output(Bool())
   }
 
   val io = IO(new FTBStorageIO)
 
-  val readValid = io.readReq.valid
-  val readReq = io.readReq.bits
-  val trainReadValid = io.trainReadReq.valid
-  val trainReadReq = io.trainReadReq.bits
-  val writeValid = io.writeReq.valid
-  val writeReq = io.writeReq.bits
+  val s0PredictReadValid = io.predictReadReq.valid
+  val s0PredictReadReq = io.predictReadReq.bits
+  val s0TrainReadValid = io.trainReadReq.valid
+  val s0TrainReadReq = io.trainReadReq.bits
+  val s2TrainWriteValid = io.trainWriteReq.valid
+  val s2TrainWriteReq = io.trainWriteReq.bits
 
   val entrySram = Seq.tabulate(NumBanks, NumWays) { (_, _) =>
     Module(new SinglePortSRAMTemplate(
@@ -33,38 +33,40 @@ class FTBStorage extends FTBModule with FTBHelper {
     ))
   }
 
-  // 同一块 SRAM：写优先于训练读，训练读优先于预测读。不同 bank 可以同时进行。
+  // FTB 在发请求前完成仲裁，每个 bank 每拍只会接到一种操作。不同 bank 可并行。
   (0 until NumBanks).foreach { bankIdx =>
-    val writeBank = bankSelected(writeValid, writeReq.bankMask, bankIdx)
-    val trainBank = bankSelected(trainReadValid, trainReadReq.bankMask, bankIdx)
-    val predictBank = bankSelected(readValid, readReq.bankMask, bankIdx)
+    val s2TrainWriteBank = bankSelected(s2TrainWriteValid, s2TrainWriteReq.bankMask, bankIdx)
+    val s0TrainReadBank = bankSelected(s0TrainReadValid, s0TrainReadReq.bankMask, bankIdx)
+    val s0PredictReadBank = bankSelected(s0PredictReadValid, s0PredictReadReq.bankMask, bankIdx)
+
     val setIdx = Mux1H(Seq(
-      writeBank -> writeReq.setIdx,
-      trainBank -> trainReadReq.setIdx,
-      predictBank -> readReq.setIdx
+      s2TrainWriteBank -> s2TrainWriteReq.setIdx,
+      s0TrainReadBank -> s0TrainReadReq.setIdx,
+      s0PredictReadBank -> s0PredictReadReq.setIdx
     ))
 
     (0 until NumWays).foreach { wayIdx =>
       val entry = entrySram(bankIdx)(wayIdx)
-      val writeWay = if (NumWays == 1) writeBank else writeBank && writeReq.wayOH.get(wayIdx)
-      entry.io.en := writeWay || trainBank || predictBank
-      entry.io.wen := writeWay
+      val s2TrainWriteWay = if (NumWays == 1) s2TrainWriteBank else s2TrainWriteBank && s2TrainWriteReq.wayOH.get(wayIdx)
+      entry.io.en := s2TrainWriteWay || s0TrainReadBank || s0PredictReadBank
+      entry.io.wen := s2TrainWriteWay
       entry.io.addr := setIdx
-      entry.io.wdata := writeReq.entry
+      entry.io.wdata := s2TrainWriteReq.entry
     }
   }
 
+  // 多 bank 时，用请求拍寄存的 bank mask 选择下一拍的同步读响应。
   val readData = entrySram.map { bank =>
     bank.map(_.io.rdata)
   }
 
   if (NumWays == 1) {
-    val predictEntries = readData.map(bank => Seq(bank.head))
-    assignBankRead(Seq(io.readResp.entry.get), predictEntries, readReq.bankMask, readValid)
-    assignBankRead(Seq(io.trainReadResp.entry.get), predictEntries, trainReadReq.bankMask, trainReadValid)
+    val s1ReadEntries = readData.map(bank => Seq(bank.head))
+    assignBankRead(Seq(io.predictReadResp.entry.get), s1ReadEntries, s0PredictReadReq.bankMask, s0PredictReadValid)
+    assignBankRead(Seq(io.trainReadResp.entry.get), s1ReadEntries, s0TrainReadReq.bankMask, s0TrainReadValid)
   } else {
-    assignBankRead(io.readResp.entries.get, readData, readReq.bankMask, readValid)
-    assignBankRead(io.trainReadResp.entries.get, readData, trainReadReq.bankMask, trainReadValid)
+    assignBankRead(io.predictReadResp.entries.get, readData, s0PredictReadReq.bankMask, s0PredictReadValid)
+    assignBankRead(io.trainReadResp.entries.get, readData, s0TrainReadReq.bankMask, s0TrainReadValid)
   }
 
   io.resetDown := entrySram(0)(0).io.resetDown.get
