@@ -3,39 +3,64 @@ package ansercore.frontend.bpu.phr
 import chisel3._
 import chisel3.util._
 
+import ansercore.frontend.FetchBlock
 import utils.{QueuePtr, XorFold}
 
 
 class PHRPtr(chunks: Int) extends QueuePtr[PHRPtr](chunks)
 
 
-class PHRMeta extends PHRBundle {
+class PHRCheckpoint extends PHRBundle {
   val nextWritePtr = new PHRPtr(RingChunks)
   val savedLowChunks = Vec(RemainChunks, UInt(Shamt.W))
 }
 
-class PHRUpdate extends PHRBundle {
-  val startPC = UInt(pcWidth.W)
-  val target = UInt(pcWidth.W)
+class PHRPath extends PHRBundle {
+  val startPC = UInt(PCWidth.W)
+  val target = UInt(PCWidth.W)
+
+  def hash: UInt = {
+    require(HashWidth < PCWidth)
+    // 两个输入都已去掉字节地址 bit 0，再跳过各自的 bit 0。
+    startPC(HashWidth, 1) ^ target(HashWidth, 1)
+  }
 }
 
-class PHROverride extends PHRBundle {
+object PHRPath {
+  def fromFetchBlock(block: FetchBlock): PHRPath = {
+    val path = Wire(new PHRPath)
+    path.startPC := block.startPC
+    path.target := block.end.target
+    path
+  }
+}
+
+class PHRRecovery extends PHRBundle {
+  val checkpoint = new PHRCheckpoint
   val taken = Bool()
-  val path = new PHRUpdate
+  val path = new PHRPath
 }
 
-class PHRRedirect extends PHRBundle {
-  val checkpoint = new PHRMeta
-  val correction = new PHROverride
+object PHRRecovery {
+  def apply(checkpoint: PHRCheckpoint, block: FetchBlock): PHRRecovery = {
+    val recovery = Wire(new PHRRecovery)
+    recovery.checkpoint := checkpoint
+    recovery.taken := block.end.taken
+    recovery.path := PHRPath.fromFetchBlock(block)
+    recovery
+  }
 }
 
-class PHRFoldedHistory(implicit info: FoldedHistoryInfo) extends PHRBundle with PHRHelper {
-
+class PHRFoldedHistory(implicit info: FoldedHistoryInfo) extends PHRBundle {
   val foldInfo = info
   val foldedHist = UInt(info.FoldedLength.W)
 
-  def foldFromPHR(logicalPHR: UInt): UInt =
-    computeFolded(logicalPHR, info.FoldedLength, info.HistoryLength)
+  def foldFromPHR(logicalPHR: UInt): UInt = {
+    require(logicalPHR.getWidth == MaxHistoryBits)
+    require(info.FoldedLength <= MaxHistoryBits)
+    require(info.HistoryLength <= MaxHistoryBits)
+    XorFold(logicalPHR, inWidth = info.HistoryLength, outWidth = info.FoldedLength)
+  }
 
   def updateFolded(evictedBits: UInt, pathHashBits: UInt): UInt = {
     val historyLen = info.HistoryLength

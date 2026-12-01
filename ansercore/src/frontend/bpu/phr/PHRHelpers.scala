@@ -2,18 +2,10 @@ package ansercore.frontend.bpu.phr
 
 import chisel3._
 import chisel3.util.{Cat, Mux1H}
-import utils.{Rota, XorFold}
+import utils.Rota
 
 trait PHRHelper {
   this: HasPHRParameters =>
-
-  def pathHash(startPC: UInt, target: UInt): UInt = {
-    require(startPC.getWidth == pcWidth)
-    require(target.getWidth == pcWidth)
-    require(HashWidth < pcWidth)
-    // 两个输入都已去掉字节地址 bit 0，再跳过各自的 bit 0。
-    startPC(HashWidth, 1) ^ target(HashWidth, 1)
-  }
 
   def readLogical(phrRing: Vec[UInt], nextWritePtr: PHRPtr): UInt = {
     require(phrRing.length == RingChunks)
@@ -26,17 +18,10 @@ trait PHRHelper {
     chunksByAge.asUInt(MaxHistoryBits - 1, 0)
   }
 
-  def computeFolded(logicalPHR: UInt, foldedLen: Int, histLen: Int): UInt = {
-    require(logicalPHR.getWidth == MaxHistoryBits)
-    require(foldedLen <= MaxHistoryBits)
-    require(histLen <= MaxHistoryBits)
-    XorFold(logicalPHR, inWidth = histLen, outWidth = foldedLen)
-  }
-
   // savedLowChunks(0) 保存下一写槽前一槽，在 taken 写回之前取样。
-  def captureMeta(logicalPHR: UInt, nextWritePtr: PHRPtr): PHRMeta = {
+  def captureCheckpoint(logicalPHR: UInt, nextWritePtr: PHRPtr): PHRCheckpoint = {
     require(logicalPHR.getWidth == MaxHistoryBits)
-    val checkpoint = Wire(new PHRMeta)
+    val checkpoint = Wire(new PHRCheckpoint)
     checkpoint.nextWritePtr := nextWritePtr
     for (age <- checkpoint.savedLowChunks.indices) {
       checkpoint.savedLowChunks(age) := logicalPHR((age + 1) * Shamt - 1, age * Shamt)
@@ -44,7 +29,7 @@ trait PHRHelper {
     checkpoint
   }
 
-  def readLogicalAtMeta(phrRing: Vec[UInt], checkpoint: PHRMeta): UInt = {
+  def readLogicalAtCheckpoint(phrRing: Vec[UInt], checkpoint: PHRCheckpoint): UInt = {
     val historyAtSavedPtr = readLogical(phrRing, checkpoint.nextWritePtr)
     val savedBitCount = RemainChunks * Shamt
     if (savedBitCount == 0) historyAtSavedPtr
@@ -52,7 +37,7 @@ trait PHRHelper {
   }
 
   // 从 nextWritePtr 开始往回写，hash 的低位 chunk 写入下一写槽。
-  def advanceTaken(checkpoint: PHRMeta, pathHashBits: UInt): Vec[UInt] = {
+  def advanceTaken(checkpoint: PHRCheckpoint, pathHashBits: UInt): Vec[UInt] = {
     require(pathHashBits.getWidth == HashWidth)
     val hashChunks = pathHashBits.asTypeOf(Vec(HashChunks, UInt(Shamt.W)))
     val takenWriteChunks = Wire(chiselTypeOf(hashChunks))
@@ -64,7 +49,7 @@ trait PHRHelper {
   }
 
   // 以 checkpoint 为写入基准，taken 时同时混入路径 hash。
-  def restoreOrAdvance(phrRing: Vec[UInt], checkpoint: PHRMeta, taken: Bool, pathHashBits: UInt): Vec[UInt] = {
+  def restoreOrAdvance(phrRing: Vec[UInt], checkpoint: PHRCheckpoint, taken: Bool, pathHashBits: UInt): Vec[UInt] = {
     val takenWriteChunks = advanceTaken(checkpoint, pathHashBits)
 
     val chunkWriteData = takenWriteChunks(0) +: (1 until HashChunks).map { chunkIndex =>

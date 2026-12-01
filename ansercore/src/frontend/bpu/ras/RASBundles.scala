@@ -2,22 +2,59 @@ package ansercore.frontend.bpu.ras
 
 import chisel3._
 import chisel3.util._
-import utils.QueuePtr
+import utils.CircularQueuePtr
+import ansercore.frontend.RASAction
+import ansercore.frontend.FetchBlock
 
 
-class RASPtr(numEntrys: Int) extends QueuePtr[RASPtr](numEntrys)
+class SQPtr(implicit ras: RASParameters) extends CircularQueuePtr[SQPtr](ras.sqDepth)
+class RSPtr(implicit ras: RASParameters) extends CircularQueuePtr[RSPtr](ras.rsDepth)
 
-class RASMeta extends RASBundle{
-  val sp      = new RASPtr(NumEntrys)
-  val topAddr = UInt(pcWidth.W)
+class RSEntry extends RASBundle{
+  val returnAddr = UInt(PCWidth.W)
 }
 
-class RASUpdateReq extends RASBundle {
-  val rasAction = UInt(2.W)
-  val pushPC    = UInt(pcWidth.W)
+class SQEntry extends RASBundle{
+  val returnAddr = UInt(PCWidth.W)
+  val nos = new SQPtr
 }
 
-class RASRecoverReq extends RASBundle {
-  val meta     = new RASMeta
-  val update   = new RASUpdateReq
+
+class RASCheckpoint extends RASBundle{
+  val sqTail = new SQPtr
+  val sqTOS = new SQPtr
+  val sqNOS = new SQPtr
+  val rsTOSR = new RSPtr
+}
+
+class RASOperation extends RASBundle{
+  val action = RASAction()
+  val returnAddr = UInt(PCWidth.W)
+
+  def hasPush : Bool = RASAction.hasPush(action)
+  def hasPop : Bool = RASAction.hasPop(action)
+  def movesTop: Bool = hasPush ^ hasPop
+}
+
+class RASRecovery extends RASBundle{
+  val checkpoint = new RASCheckpoint
+  val operation = new RASOperation
+}
+
+object RASOperation{
+  def apply(fetchBlock : FetchBlock): RASOperation = {
+    val operation = Wire(new RASOperation)
+    operation.action := fetchBlock.end.cfiAttribute.rasAction
+    operation.returnAddr := fetchBlock.fallThroughPC
+    operation
+  }
+}
+
+object RASRecovery{
+  def apply(fetchBlock: FetchBlock, checkpoint: RASCheckpoint): RASRecovery = {
+    val recovery = Wire(new RASRecovery)
+    recovery.checkpoint := checkpoint
+    recovery.operation := RASOperation(fetchBlock)
+    recovery
+  }
 }

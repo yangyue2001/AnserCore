@@ -5,13 +5,14 @@ import chisel3.util._
 import ansercore.frontend.bpu.HasBPUParameters
 
 case class RASParameters(
-    numEntrys: Int = 16,
+    sqDepth: Int = 16,
+    rsDepth: Int = 16,
 ) {
 }
 
 trait HasRASParameters extends HasBPUParameters {
-  def rasParameters = bpuParameters.rasParameters
+  implicit def rasParameters: RASParameters = bpuParameters.rasParameters
 
-  def NumEntrys = rasParameters.numEntrys
-  def NumEntrysWidth = log2Ceil(NumEntrys)
+  def SQDepth = rasParameters.sqDepth
+  def RSDepth = rasParameters.rsDepth
 }

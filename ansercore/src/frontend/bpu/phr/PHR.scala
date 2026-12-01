@@ -5,16 +5,11 @@ import chisel3.util._
 
 class PHR extends PHRModule with PHRHelper {
   class PHRIO extends PHRBundle {
-    val s1Fire = Input(Bool())
-    val s2Fire = Input(Bool())
-    val s0FoldedPHR = Output(new PHRAllFoldedHistories)
-    val s1FoldedPHR = Output(new PHRAllFoldedHistories)
-    val s3Checkpoint = Output(new PHRMeta)
-    val s1TakenUpdate = Flipped(Valid(new PHRUpdate))
-    val s2Override = Flipped(Valid(new PHROverride))
-    val s3Override = Flipped(Valid(new PHROverride))
-    val redirect = Flipped(Valid(new PHRRedirect))
-    val trainCheckpoint = Input(new PHRMeta)
+    val update = Flipped(Valid(new PHRPath))
+    val recover = Flipped(Valid(new PHRRecovery))
+    val checkpoint = Output(new PHRCheckpoint)
+    val predictionFoldedPHR = Output(new PHRAllFoldedHistories)
+    val trainCheckpoint = Input(new PHRCheckpoint)
     val trainFoldedPHR = Output(new PHRAllFoldedHistories)
   }
 
@@ -24,51 +19,35 @@ class PHR extends PHRModule with PHRHelper {
   val phrRing = RegInit(0.U.asTypeOf(Vec(RingChunks, UInt(Shamt.W))))
   val currentFoldedPHR = RegInit(0.U.asTypeOf(new PHRAllFoldedHistories))
 
-  // 预测前的现场随块前进，包括预测 not-taken 的块。
+  // 输出更新前的现场，由调用方随 FetchBlock 保存。
   val currentLogicalPHR = readLogical(phrRing, nextWritePtr)
-  val s1Checkpoint = captureMeta(currentLogicalPHR, nextWritePtr)
-  val s2Checkpoint = RegEnable(s1Checkpoint, io.s1Fire)
-  val s3Checkpoint = RegEnable(s2Checkpoint, io.s2Fire)
-  io.s3Checkpoint := s3Checkpoint
+  val currentCheckpoint = captureCheckpoint(currentLogicalPHR, nextWritePtr)
+  io.checkpoint := currentCheckpoint
 
-  val correctionValid = io.redirect.valid || io.s3Override.valid || io.s2Override.valid
-  val selectedCorrection = MuxCase(io.s2Override.bits, Seq(
-    io.redirect.valid -> io.redirect.bits.correction,
-    io.s3Override.valid -> io.s3Override.bits,
-  ))
-  val recoveryCheckpoint = MuxCase(s2Checkpoint, Seq(
-    io.redirect.valid -> io.redirect.bits.checkpoint,
-    io.s3Override.valid -> s3Checkpoint,
-  ))
-  val s1Path = io.s1TakenUpdate.bits
-  val s1PathHash = pathHash(s1Path.startPC, s1Path.target)
-  val correctionPath = selectedCorrection.path
-  val correctionPathHash = pathHash(correctionPath.startPC, correctionPath.target)
-
-  // 正常 taken 做增量折叠。纠错从预测前的现场重建，按实际方向可再推进一次。
-  val restoredLogicalPHR = readLogicalAtMeta(phrRing, recoveryCheckpoint)
-  val correctedLogicalPHR = Mux(
-    selectedCorrection.taken,
-    ((restoredLogicalPHR << Shamt) ^ correctionPathHash)(MaxHistoryBits - 1, 0),
-    restoredLogicalPHR,
+  val recovery = io.recover.bits
+  val updateHash = io.update.bits.hash
+  val recoveryHash = recovery.path.hash
+  val restoredHistory = readLogicalAtCheckpoint(phrRing, recovery.checkpoint)
+  val recoveredHistory = Mux(recovery.taken,
+    ((restoredHistory << Shamt) ^ recoveryHash)(MaxHistoryBits - 1, 0),
+    restoredHistory,
   )
   val nextFoldedPHR = MuxCase(currentFoldedPHR, Seq(
-    correctionValid -> currentFoldedPHR.foldFromPHR(correctedLogicalPHR),
-    io.s1TakenUpdate.valid -> currentFoldedPHR.updateFolded(currentLogicalPHR, s1PathHash),
+    io.recover.valid -> currentFoldedPHR.foldFromPHR(recoveredHistory),
+    io.update.valid -> currentFoldedPHR.updateFolded(currentLogicalPHR, updateHash),
   ))
 
-  val ringCheckpoint = Mux(correctionValid, recoveryCheckpoint, s1Checkpoint)
-  val ringPathHash = Mux(correctionValid, correctionPathHash, s1PathHash)
-  // 写使能有效时，只有纠正为 not-taken 才原地恢复指针。
-  val restoreOnly = correctionValid && !selectedCorrection.taken
-  when(correctionValid || io.s1TakenUpdate.valid) {
-    phrRing := restoreOrAdvance(phrRing, ringCheckpoint, !restoreOnly, ringPathHash)
-    nextWritePtr := Mux(restoreOnly, ringCheckpoint.nextWritePtr, ringCheckpoint.nextWritePtr + 1.U)
+  // 普通 update 追加一条 taken 路径。recover 优先，按恢复块的方向决定是否追加。
+  when(io.recover.valid || io.update.valid) {
+    val base = Mux(io.recover.valid, recovery.checkpoint, currentCheckpoint)
+    val advance = !io.recover.valid || recovery.taken
+    val hash = Mux(io.recover.valid, recoveryHash, updateHash)
+    phrRing := restoreOrAdvance(phrRing, base, advance, hash)
+    nextWritePtr := Mux(advance, base.nextWritePtr + 1.U, base.nextWritePtr)
   }
   currentFoldedPHR := nextFoldedPHR
 
-  // S0 和同拍选择的新 PC 对齐，S1 使用当前块预测前的历史。
-  io.s0FoldedPHR := nextFoldedPHR
-  io.s1FoldedPHR := currentFoldedPHR
-  io.trainFoldedPHR := currentFoldedPHR.foldFromPHR(readLogicalAtMeta(phrRing, io.trainCheckpoint))
+  // 新预测使用本拍 update 或 recover 生效后的历史。
+  io.predictionFoldedPHR := nextFoldedPHR
+  io.trainFoldedPHR := currentFoldedPHR.foldFromPHR(readLogicalAtCheckpoint(phrRing, io.trainCheckpoint))
 }
