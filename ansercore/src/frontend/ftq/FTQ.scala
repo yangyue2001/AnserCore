@@ -7,10 +7,12 @@ import ansercore.frontend.FTQToBPUIO
 import ansercore.frontend.BPUToFTQIO
 import ansercore.frontend.IFUToFTQIO
 import ansercore.frontend.FTQToIFUIO
+import ansercore.BackendFetchAction
+import ansercore.frontend.{CFIAttribute, CFIType, FetchBlock, FetchBlockEnd, RASAction}
 import ansercore.frontend.BackendToFTQIO
 import ansercore.frontend.FTQToBackendIO
-import ansercore.frontend.CFIAttribute
-import ansercore.frontend.bpu.BPUTrainMeta
+import ansercore.frontend.bpu.BPURedirectAction
+import firtoolresolver.shaded.coursier.Fetch
 
 class FTQ extends FTQModule with HasCircularQueuePtrHelper with FTQHelper {
   class FTQIO extends FTQBundle {
@@ -18,7 +20,7 @@ class FTQ extends FTQModule with HasCircularQueuePtrHelper with FTQHelper {
     val fromBPU = Flipped(new BPUToFTQIO)
     val toBPU = new FTQToBPUIO
 // ftq <=> ifu
-    val fromIFU = Flipped(Valid(new IFUToFTQIO))
+    val fromIFU = Flipped(new IFUToFTQIO)
     val toIFU = new FTQToIFUIO
 // ftq <=> backend
     val fromBackend = Flipped(new BackendToFTQIO)
@@ -31,30 +33,28 @@ class FTQ extends FTQModule with HasCircularQueuePtrHelper with FTQHelper {
   val fromIFU = io.fromIFU
   val fromBackend = io.fromBackend
   //BPU s1
-  val s1FetchValid = fromBPU.s1Fetch.valid
-  val s1FetchPC = fromBPU.s1Fetch.bits
-  val s1FetchFire = fromBPU.s1Fetch.fire
+  val s1FetchValid = fromBPU.s1FetchStartPC.valid
+  val s1Fire = fromBPU.s1FetchStartPC.fire
+  val s1FetchStartPC = fromBPU.s1FetchStartPC.bits
   //BPU s3
-  val s3ResultValid = fromBPU.s3Result.valid
-  val s3Result = fromBPU.s3Result.bits
-  val s3Prediction = s3Result.prediction
-  val s3Meta = s3Result.meta
-  val s3FTQPtr = s3Result.s3FTQPtr
-  val s3Override = s3Result.s3Override
+  val s3Valid = fromBPU.s3Update.valid
+  val s3Update = fromBPU.s3Update.bits
+  val s3FTQPtr = s3Update.ftqPtr
   //backend
   val backendCommitValid = fromBackend.commit.valid
   val backendCommit = fromBackend.commit.bits
   val backendRedirectValid = fromBackend.redirect.valid
   val backendRedirect = fromBackend.redirect.bits
-  val backendPtr = backendRedirect.redirectPosition.ptr
+  val backendRedirectPtr = backendRedirect.redirectPosition.ptr
   //predecode
-  val predecodeValid = fromIFU.valid
-  val predecode = fromIFU.bits.preDecodeInfo
-  val predecodePtr = fromIFU.bits.ftqPtr
-  val predecodeRedirect = predecodeValid && predecode.redirectValid
+  val predecodeValid = fromIFU.predecodeUpdate.valid
+  val predecodestartPC = fromIFU.predecodeUpdate.bits.startPC
+  val predecodeInfo = fromIFU.predecodeUpdate.bits.preDecodeInfo
+  val predecodeEnd = predecodeInfo.end
+  val predecodePtr = fromIFU.predecodePtr
 
   //lookup
-  val lookupFire = io.toIFU.lookUp.fire
+  val lookupFire = io.toIFU.lookup.fire
   //fetch
   val fetchFire = io.toIFU.fetch.fire
   //commit
@@ -63,35 +63,51 @@ class FTQ extends FTQModule with HasCircularQueuePtrHelper with FTQHelper {
   val pushPtr = RegInit(0.U.asTypeOf(new FTQPtr))
   val lookupPtr = RegInit(0.U.asTypeOf(new FTQPtr))
   val fetchPtr = RegInit(0.U.asTypeOf(new FTQPtr))
+  // Entries in [popPtr, commitPtr) have committed and are ready to train.
+  val commitPtr = RegInit(0.U.asTypeOf(new FTQPtr))
   val popPtr = RegInit(0.U.asTypeOf(new FTQPtr))
-
-  // 后端重定向压过 predecode。s3 override 只冲掉后面的块，自己的指令还要执行。
-  val bpuOverride = s3ResultValid && s3Override
-  val redirectFlush = backendRedirectValid || predecodeRedirect
-  val redirectPtr = Mux(backendRedirectValid, backendPtr, predecodePtr)
-  val ftqFlush = bpuOverride || redirectFlush
   val ftqEntries = RegInit(VecInit.fill(FTQSize)(0.U.asTypeOf(new FTQEntry)))
+  // 后端重定向压过 predecode。s3 override 只冲掉后面的块，自己的指令还要执行。
+  val bpuOverride = s3Valid && s3Update.overridesPrevious
+  val predecodeRedirectValid = predecodeValid && predecodeInfo.redirectValid
+  val redirectFlush = backendRedirectValid || predecodeRedirectValid
+  val redirectPtr = Mux(backendRedirectValid, backendRedirectPtr, predecodePtr)
+  val afterS3 = s3FTQPtr + 1.U
+  val redirectEntry = ftqEntries(redirectPtr.value)
+  val backendEntry = ftqEntries(backendRedirectPtr.value)
+  val backendOffset = backendRedirect.redirectPosition.offset
+  val backendIsRVC = backendEntry.isRVC(backendOffset)
+  val replay = backendRedirectValid && backendRedirect.fetchAction === BackendFetchAction.replayInst
+  val replayLength = Mux(backendIsRVC, 1.U, 2.U)
+  // A replay retains only the prefix preceding the replayed instruction.
+  val isFirstInstInBlock = (backendOffset === 0.U) || ((backendOffset === 1.U) && !backendIsRVC)
+  val discardRedirectEntry = replay && isFirstInstInBlock
+  val afterRedirect = Mux(discardRedirectEntry, redirectPtr, redirectPtr + 1.U)
+
+
+  val lookupOverrideFlush = bpuOverride && (lookupPtr > s3FTQPtr)
+  val fetchOverrideFlush = bpuOverride && (fetchPtr > s3FTQPtr)
 
   when(redirectFlush){
-    pushPtr := redirectPtr + 1.U
+    pushPtr := afterRedirect
   }.elsewhen(bpuOverride){
-    pushPtr := s3FTQPtr
-  }.elsewhen(s1FetchFire){
+    pushPtr := afterS3
+  }.elsewhen(s1Fire){
     pushPtr := pushPtr + 1.U
   }
 
   when(redirectFlush){
-    lookupPtr := redirectPtr + 1.U
-  }.elsewhen(bpuOverride){
-    lookupPtr := s3FTQPtr
+    lookupPtr := afterRedirect
+  }.elsewhen(lookupOverrideFlush){
+    lookupPtr := afterS3
   }.elsewhen(lookupFire){
     lookupPtr := lookupPtr + 1.U
   }
 
   when(redirectFlush){
-    fetchPtr := redirectPtr + 1.U
-  }.elsewhen(bpuOverride){
-    fetchPtr := s3FTQPtr
+    fetchPtr := afterRedirect
+  }.elsewhen(fetchOverrideFlush){
+    fetchPtr := afterS3
   }.elsewhen(fetchFire){
     fetchPtr := fetchPtr + 1.U
   }
@@ -100,151 +116,87 @@ class FTQ extends FTQModule with HasCircularQueuePtrHelper with FTQHelper {
     popPtr := popPtr + 1.U
   }
 
-  val full = isFull(pushPtr, popPtr)
-  val empty = isEmpty(pushPtr, popPtr)
-  // redirect 留下自己 冲掉(ptr, pushPtr) s3 override 不留自己，冲掉[ptr, pushPtr)。
-  val flushStart = Mux(redirectFlush, redirectPtr + 1.U, s3FTQPtr)
-  val flushMask = circularRangMask(flushStart, pushPtr)
+  val backendEndOffset = Mux(replay && !discardRedirectEntry, backendOffset - replayLength, backendOffset)
+  when(backendCommitValid && backendRedirectValid && backendCommit.ptr === backendRedirectPtr) {
+    assert(backendCommit.offset =/= backendOffset, "Backend cannot commit and redirect the same instruction in one cycle")
+  }
 
-  val backCommitEntry = ftqEntries(backendCommit.ptr.value)
-  // 后端在块中间改道时，这一拍就把块结束在重定向的那条指令上。
-  val redirectEndsHere = backendRedirectValid &&
-    backendCommit.ptr === backendPtr &&
-    backendRedirect.redirectPosition.offset === backendCommit.offset
-  val commitHit = backCommitEntry.fetchBlock.endOffset === backendCommit.offset || redirectEndsHere
+  val commitAtBlockEnd = backendCommit.offset === ftqEntries(backendCommit.ptr.value).fetchBlock.end.endOffset
+  when(backendCommitValid) {
+    commitPtr := Mux(commitAtBlockEnd, backendCommit.ptr + 1.U, backendCommit.ptr)
+  }
 
-  val commitRange = Mux(
-    commitHit,
-    circularRangMask(popPtr, backendCommit.ptr) | UIntToOH(backendCommit.ptr.value),
-    circularRangMask(popPtr, backendCommit.ptr),
-  )
+  val backendRedirectAtBlockEnd = backendOffset === backendEntry.fetchBlock.end.endOffset
+  val conditionalBranchAttribute = Wire(new CFIAttribute)
+  conditionalBranchAttribute.cfiType := CFIType.conditional
+  conditionalBranchAttribute.rasAction := RASAction.none
 
-  val fetchParallel = lookupPtr === fetchPtr
+  val backendRedirectEnd = Wire(new FetchBlockEnd)
+  backendRedirectEnd.endOffset := backendEndOffset
+  backendRedirectEnd.taken := backendRedirect.actualTaken
+  backendRedirectEnd.target := backendRedirect.target
+  // Predecode has verified the old tail. An earlier mispredicted exit is a conditional branch.
+  backendRedirectEnd.cfiAttribute := Mux(backendRedirect.mispredict,
+    Mux(backendRedirectAtBlockEnd, backendEntry.fetchBlock.end.cfiAttribute, conditionalBranchAttribute),
+    CFIAttribute.none)
 
-//状态机
   ftqEntries.zipWithIndex.foreach{case(entry, idx) =>
-    val state = entry.state
-    val nextState = Wire(FTQState())
-    nextState := state
-    val commitEn = backendCommitValid && commitRange(idx)
-    val entryFlushed = ftqFlush && flushMask(idx)
-    val lookupEn = idx.U === lookupPtr.value && lookupFire
-    val fetchEn = idx.U === fetchPtr.value && fetchFire
-    val popEn = idx.U === popPtr.value && popFire
-    val pushEn = s1FetchFire && idx.U === pushPtr.value
+    val pushEn = s1Fire && idx.U === pushPtr.value
 
-    val predecodeHere = predecodeValid && idx.U === predecodePtr.value
-    val s3Hit = s3ResultValid && idx.U === s3FTQPtr.value && !entryFlushed
+    val predecodeEn = predecodeValid && idx.U === predecodePtr.value
+    val bpuS3UpdateEn = s3Valid && idx.U === s3FTQPtr.value
     // 同一拍预译码看见真实指令，预测字段以它为准。s3 仍然留下训练用的 meta。
-    val predecodeEn = predecodeHere && !entryFlushed
-    val s3En = s3Hit && !predecodeHere
-    val backendEn = backendRedirectValid && idx.U === backendPtr.value && !entryFlushed
-
-    assert(
-      PopCount(Seq(s3En, predecodeEn, backendEn)) <= 1.U,
-      s"different stages cannot be active in the same cycle"
-    )
-    switch(state){
-      is(FTQState.lookup){
-        // 指针重合时 lookup 和 fetch 同一拍。fetch 没接住就不能直接等提交，否则这条块再也不会取指。
-        when(lookupEn && fetchParallel && fetchFire){
-          nextState := FTQState.waitCommit
-        }.elsewhen(lookupEn){
-          nextState := FTQState.fetch
-        }.otherwise{
-          nextState := FTQState.lookup
-        }
-      }
-
-      is(FTQState.fetch){
-        when(fetchEn){
-          nextState := FTQState.waitCommit
-        }.otherwise{
-          nextState := FTQState.fetch
-        }
-      }
-
-      is(FTQState.waitCommit){
-        when(commitEn){
-          nextState := FTQState.commit
-        }.otherwise{
-          nextState := FTQState.waitCommit
-        }
-      }
-
-      is(FTQState.commit){
-        when(popEn){
-          nextState := FTQState.lookup
-        }.otherwise{
-          nextState := FTQState.commit
-        }
-      }
-    }
-
-    when(entryFlushed){
-      state := FTQState.lookup
-    }.otherwise{
-      state := nextState
-    }
-
-    val block = entry.fetchBlock
-    val oldTaken = block.taken
-    val oldTarget = block.target
-    val oldEnd = block.endOffset
-
-
-    val predecodeDirWrong = oldTaken =/= predecode.taken || oldEnd =/= predecode.endOffset
-    val predecodeTargetWrong = predecode.taken && oldTarget =/= predecode.target
-    val backendDirWrong = oldTaken =/= backendRedirect.taken || oldEnd =/= backendRedirect.redirectPosition.offset
-    val backendTargetWrong = backendRedirect.taken && oldTarget =/= backendRedirect.target
+    val backendEn = backendRedirectValid && idx.U === backendRedirectPtr.value
 
     when(pushEn){
-      block.startAddr := s1FetchPC
+      entry.fetchBlock.startPC := s1FetchStartPC
     }
 
     when(backendEn){
-      block.endOffset := backendRedirect.redirectPosition.offset
-      block.target := backendRedirect.target
-      block.taken := backendRedirect.taken
-      block.cfiAttribute := backendRedirect.cfiAttribute
+      entry.fetchBlock.end := backendRedirectEnd
     }.elsewhen(predecodeEn){
-      block.endOffset := predecode.endOffset
-      block.target := predecode.target
-      block.taken := predecode.taken
-      block.cfiAttribute := predecode.cfiAttribute
-    }.elsewhen(s3En){
-      block.endOffset := s3Prediction.endOffset
-      block.target := s3Prediction.target
-      block.taken := s3Prediction.taken
-      block.cfiAttribute := s3Prediction.endCFIAttribute
-    }.elsewhen(pushEn){
-      block.endOffset := (FetchBlockNumSlots - 1).U(FetchBlockOffsetWidth.W)
-      block.target := nextPC(s1FetchPC, (FetchBlockNumSlots - 1).U(FetchBlockOffsetWidth.W))
-      block.taken := false.B
-      block.cfiAttribute := 0.U.asTypeOf(new CFIAttribute)
+      entry.fetchBlock.end := predecodeEnd
+    }.elsewhen(bpuS3UpdateEn){
+      entry.fetchBlock.end := s3Update.end
     }
 
-    when(backendEn){
-      block.dirMispredict := backendRedirect.mispredict && backendDirWrong
-      block.targetMispredict := backendRedirect.mispredict && backendTargetWrong
-    }.elsewhen(predecodeEn){
-      block.dirMispredict := predecode.redirectValid && predecodeDirWrong
-      block.targetMispredict := predecode.redirectValid && predecodeTargetWrong
-    }.elsewhen(s3En){
-      block.dirMispredict := false.B
-      block.targetMispredict := false.B
+    when(pushEn){
+      entry.mispredict := false.B
+    }.elsewhen(backendEn && backendRedirect.mispredict) {
+      entry.mispredict := true.B
+    }.elsewhen(predecodeEn && predecodeInfo.redirectValid) {
+      entry.mispredict := true.B
     }
 
     when(predecodeEn){
-      entry.isRVC := predecode.isRVC
+      entry.isRVC := predecodeInfo.isRVC
     }
 
-    when(s3Hit){
-      entry.meta.ftbMeta := s3Meta.ftb
-      entry.meta.tageMeta := s3Meta.tage
-      entry.meta.ittageMeta := s3Meta.ittage
-      entry.spec.rasMeta := s3Meta.ras
-      entry.spec.phrMeta := s3Meta.phr
+    when(bpuS3UpdateEn){
+      entry.meta.ftbMeta.brSlot.offset := s3Update.meta.ftb.brSlot.offset
+      entry.meta.ftbMeta.brSlot.lower := s3Update.meta.ftb.brSlot.lower
+      entry.meta.ftbMeta.brSlot.tarStat := s3Update.meta.ftb.brSlot.tarStat
+      entry.meta.tageMeta := s3Update.meta.tage
+      entry.meta.ittageMeta := s3Update.meta.ittage
+      entry.spec.rasCheckpoint := s3Update.meta.ras
+      entry.spec.phrCheckpoint := s3Update.meta.phr
+    }
+
+    val predecodeFTBAlias = predecodeEn && predecodeInfo.ftbAlias
+    val s3Slots = s3Update.meta.ftb
+    val predecodeTailSlot = predecodeInfo.decodeDirectTail
+    val usePredecodeTail = predecodeFTBAlias && predecodeTailSlot.valid
+    when(bpuS3UpdateEn || predecodeFTBAlias) {
+      entry.meta.ftbMeta.brSlot.valid := Mux(predecodeFTBAlias, false.B, s3Slots.brSlot.valid)
+      entry.meta.ftbMeta.tailSlot.cfiAttribute := Mux(predecodeFTBAlias,
+        Mux(predecodeTailSlot.valid, predecodeTailSlot.bits.cfiAttribute, CFIAttribute.none),
+        s3Slots.tailSlot.cfiAttribute)
+    }
+    when(bpuS3UpdateEn || usePredecodeTail) {
+      val tailWriteData = Mux(usePredecodeTail, predecodeTailSlot.bits, s3Slots.tailSlot)
+      entry.meta.ftbMeta.tailSlot.offset := tailWriteData.offset
+      entry.meta.ftbMeta.tailSlot.lower := tailWriteData.lower
+      entry.meta.ftbMeta.tailSlot.tarStat := tailWriteData.tarStat
     }
   }
 
@@ -252,97 +204,83 @@ class FTQ extends FTQModule with HasCircularQueuePtrHelper with FTQHelper {
   //lookup
   val lookupBypass = lookupPtr === pushPtr
   val lookupEntry = ftqEntries(lookupPtr.value)
-  val lookupEntryValid = (pushPtr > lookupPtr) && lookupEntry.isLookup && !ftqFlush
-  val lookupReq = lookupEntryValid || lookupBypass && s1FetchFire
-  val lookupValid = lookupReq
-  val ftqLookup = Wire(new FTQLookup)
-  ftqLookup.ftqPtr := Mux(lookupBypass, pushPtr, lookupPtr)
-  ftqLookup.lookupPC := Mux(lookupBypass, s1FetchPC, lookupEntry.fetchBlock.startAddr)
-
+  val hasPendingLookup = pushPtr > lookupPtr
   //fetch
+  val fetchBypass = fetchPtr === lookupPtr
   val fetchEntry = ftqEntries(fetchPtr.value)
-  val fetchBypass = fetchParallel && lookupBypass
-  val fetchEntryValid = fetchEntry.isFetch && !ftqFlush
-  val fetchReq = fetchEntryValid || fetchParallel && lookupReq
-  val fetchValid = fetchReq
-  val ftqFetch = Wire(new FTQFetch)
-  val fetchFullOffset = (FetchBlockNumSlots - 1).U(FetchBlockOffsetWidth.W)
-  ftqFetch.icacheFetch.ftqPtr := Mux(fetchBypass, pushPtr, fetchPtr)
-  ftqFetch.icacheFetch.fetchPC := Mux(fetchBypass, s1FetchPC, fetchEntry.fetchBlock.startAddr)
-  ftqFetch.icacheFetch.parallel := false.B
-  ftqFetch.ifuPrediction.endOffset := Mux(
-    fetchBypass,
-    fetchFullOffset,
-    fetchEntry.fetchBlock.endOffset,
-  )
-  ftqFetch.ifuPrediction.taken := !fetchBypass && fetchEntry.fetchBlock.taken
-  ftqFetch.ifuPrediction.target := Mux(
-    fetchBypass,
-    nextPC(s1FetchPC, fetchFullOffset),
-    fetchEntry.fetchBlock.target,
-  )
-  ftqFetch.ifuPrediction.rasTopAddr := Mux(fetchBypass, 0.U(pcWidth.W), fetchEntry.spec.rasMeta.topAddr)
+  val fetchFromS1 = fetchBypass && lookupBypass
+  val hasPendingFetch = lookupPtr > fetchPtr
 
-  //commit
-  val commitEntry = ftqEntries(popPtr.value)
   //redirect。s3 override 不产生 BPU redirect。
-  val backRedirectEntry = ftqEntries(backendPtr.value)
-  val redirectEntry = ftqEntries(redirectPtr.value)
-  // predecode.target 只是跳转目标。not-taken 时重定向回到顺序下一条。
-  val predecodeRedirectTarget = Mux(
-    predecode.taken,
-    predecode.target,
-    nextPC(fromIFU.bits.startPC, predecode.endOffset),
-  )
-  val redirectCfi = Mux(backendRedirectValid, backendRedirect.cfiAttribute, predecode.cfiAttribute)
-  val redirectTarget = Mux(backendRedirectValid, backendRedirect.target, predecodeRedirectTarget)
-  val redirectTaken = Mux(backendRedirectValid, backendRedirect.taken, predecode.taken)
-  val redirectStartPC = Mux(backendRedirectValid, backRedirectEntry.fetchBlock.startAddr, fromIFU.bits.startPC) // 需要思考一下
-  val redirectEndOffset = Mux(backendRedirectValid, backendRedirect.redirectPosition.offset, predecode.endOffset) // 没什么问题
+  val backendRedirectBlock = Wire(new FetchBlock)
+  backendRedirectBlock.startPC := backendEntry.fetchBlock.startPC
+  backendRedirectBlock.end := backendRedirectEnd
+  // A replay uses the original instruction offset even when the retained block was shortened.
+  val backendRestartPC = utils.Mux1H(Seq(
+    (backendRedirect.fetchAction === BackendFetchAction.replayInst) ->
+      cfiPC(backendRedirectBlock.startPC, backendOffset, backendIsRVC),
+    (backendRedirect.fetchAction === BackendFetchAction.nextInst) -> backendRedirectBlock.fallThroughPC,
+    (backendRedirect.fetchAction === BackendFetchAction.useTarget) -> backendRedirectBlock.end.target,
+  ))
 
-  val trainBlock = Wire(new FTQFetchBlcokEntry)
-  trainBlock := commitEntry.fetchBlock
+  val predecodeRedirectBlock = Wire(new FetchBlock)
+  predecodeRedirectBlock.startPC := predecodestartPC
+  predecodeRedirectBlock.end := predecodeEnd
 
-  val trainMeta = Wire(new BPUTrainMeta)
-  trainMeta.ftb := commitEntry.meta.ftbMeta
-  trainMeta.tage := commitEntry.meta.tageMeta
-  trainMeta.ittage := commitEntry.meta.ittageMeta
-  trainMeta.phr := commitEntry.spec.phrMeta
-
-//to BPU
-  // 还有块没完成预译码时不接收新块，避免重定向复用指针后配错指令。
-  io.fromBPU.s1Fetch.ready := (!full || popFire)
-  io.toBPU.bpuPtr := pushPtr
-
-  io.toBPU.train.valid := commitEntry.isCommit
-  io.toBPU.train.bits.fetchBlockInfo := trainBlock
-  io.toBPU.train.bits.meta := trainMeta
-  io.toBPU.redirect.valid := redirectFlush
-  io.toBPU.redirect.bits.target := redirectTarget
-  io.toBPU.redirect.bits.taken := redirectTaken
-  io.toBPU.redirect.bits.startPC := redirectStartPC
-  io.toBPU.redirect.bits.endOffset := redirectEndOffset
-  io.toBPU.redirect.bits.cfiAttribute := redirectCfi
-  io.toBPU.redirect.bits.meta.phr := redirectEntry.spec.phrMeta
-  io.toBPU.redirect.bits.meta.ras := redirectEntry.spec.rasMeta
+  val redirectBlock = Mux(backendRedirectValid, backendRedirectBlock, predecodeRedirectBlock)
 
 //to IFU
-  io.toIFU.s3Override := s3ResultValid && s3Override
-  io.toIFU.lookUp.valid := lookupValid
-  io.toIFU.lookUp.bits := ftqLookup
-  io.toIFU.fetch.valid := fetchValid
-  io.toIFU.fetch.bits := ftqFetch
+  val lookupReqAvailable = hasPendingLookup || (lookupBypass && s1Fire)
+  io.toIFU.lookup.valid := !(redirectFlush || lookupOverrideFlush) && lookupReqAvailable
+  io.toIFU.lookup.bits.lookupPC := Mux(lookupBypass, s1FetchStartPC, lookupEntry.fetchBlock.startPC)
+  io.toIFU.lookup.bits.ftqPtr := lookupPtr
+
+  io.toIFU.fetch.valid := !(redirectFlush || fetchOverrideFlush) &&
+    (hasPendingFetch || fetchBypass && lookupReqAvailable)
+  io.toIFU.fetch.bits.ftqPtr := fetchPtr
+  io.toIFU.fetch.bits.startPC := Mux(fetchFromS1, s1FetchStartPC, fetchEntry.fetchBlock.startPC)
+  io.toIFU.fetch.bits.parallel := fetchBypass
+  io.toIFU.bpuOverride.valid := bpuOverride
+  io.toIFU.bpuOverride.bits := s3FTQPtr
+//predecode
+ // The earliest instruction response can coincide with the S3 write for this block.
+  val predecodeEntry = ftqEntries(predecodePtr.value)
+  val predecodeS3Hit = s3Valid && s3FTQPtr === predecodePtr
+  io.toIFU.predecodeQueryResp.end := Mux(predecodeS3Hit, s3Update.end, predecodeEntry.fetchBlock.end)
+  io.toIFU.predecodeQueryResp.ftbSlots := Mux(predecodeS3Hit, s3Update.meta.ftb, predecodeEntry.meta.ftbMeta)
+
+//to BPU
+  val full = isFull(pushPtr, popPtr)
+  io.fromBPU.s1FetchStartPC.ready := !full
+  io.toBPU.bpuPtr := pushPtr
+//train
+  val trainValid = popPtr =/= commitPtr
+  val trainEntry = ftqEntries(popPtr.value)
+  io.toBPU.train.valid := trainValid
+  io.toBPU.train.bits.fetchBlock := trainEntry.fetchBlock
+  io.toBPU.train.bits.mispredict := trainEntry.mispredict
+  io.toBPU.train.bits.meta.ftb := trainEntry.meta.ftbMeta
+  io.toBPU.train.bits.meta.tage := trainEntry.meta.tageMeta
+  io.toBPU.train.bits.meta.ittage := trainEntry.meta.ittageMeta
+  io.toBPU.train.bits.meta.phr := trainEntry.spec.phrCheckpoint
+//redirect
+  io.toBPU.redirect.valid := redirectFlush
+  io.toBPU.redirect.bits.fetchBlock := redirectBlock
+  io.toBPU.redirect.bits.restartPC := Mux(backendRedirectValid, backendRestartPC, predecodeRedirectBlock.nextPC)
+  io.toBPU.redirect.bits.action := Mux(backendRedirectValid,
+    Mux(backendRedirect.fetchAction === BackendFetchAction.waitForResume, BPURedirectAction.waitForResume, BPURedirectAction.usePC),
+    Mux(predecodeEnd.taken && predecodeEnd.cfiAttribute.hasPop, BPURedirectAction.useRAS, BPURedirectAction.usePC))
+  val useS3Checkpoint = !backendRedirectValid && predecodeRedirectValid && predecodeS3Hit
+  io.toBPU.redirect.bits.checkpoint.phr := Mux(useS3Checkpoint, s3Update.meta.phr, redirectEntry.spec.phrCheckpoint)
+  io.toBPU.redirect.bits.checkpoint.ras := Mux(useS3Checkpoint, s3Update.meta.ras, redirectEntry.spec.rasCheckpoint)
 
 //to Backend
   val queryPos    = fromBackend.predQuery
   val queryEntry  = ftqEntries(queryPos.ptr.value)
-  val queryStart  = queryEntry.fetchBlock.startAddr
+  val queryStart  = queryEntry.fetchBlock.startPC
   val queryOffset = queryPos.offset
   val queryRVC    = queryEntry.isRVC(queryOffset)
-  val predResp    = Wire(chiselTypeOf(io.toBackend.predQueryResp))
-  predResp.pc     := cfiPC(queryStart, queryOffset, queryRVC)
-  predResp.nextPC := nextPC(queryStart, queryOffset)
-  predResp.taken  := queryEntry.fetchBlock.taken && queryOffset === queryEntry.fetchBlock.endOffset
-  predResp.target := queryEntry.fetchBlock.target
-  io.toBackend.predQueryResp := predResp
+  io.toBackend.predQueryResp.cfiPC := cfiPC(queryStart, queryOffset, queryRVC)
+  io.toBackend.predQueryResp.taken := queryEntry.fetchBlock.end.taken && queryOffset === queryEntry.fetchBlock.end.endOffset
+  io.toBackend.predQueryResp.target := queryEntry.fetchBlock.end.target
 }

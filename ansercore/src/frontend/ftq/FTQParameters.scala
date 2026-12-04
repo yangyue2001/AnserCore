@@ -10,4 +10,5 @@ case class FTQParameters(
 }
 
 trait HasFTQParameters extends HasFrontendParameters{
+  implicit def ftqParameters: FTQParameters = frontendParameters.ftqParameters
 }
