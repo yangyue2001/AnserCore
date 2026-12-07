@@ -20,6 +20,22 @@ class ICacheFetchResp extends ICacheBundle{
   val startPC = UInt(pcWidth.W)
 }
 
+class ICacheMemReq extends ICacheBundle {
+  val id = UInt((MshrIdxWidth + 1).W)
+  val addr = UInt(ICacheToL2BeatAddrWidth.W)
+}
+
+class ICacheMemResp extends ICacheBundle {
+  val id = UInt((MshrIdxWidth + 1).W)
+  val data = UInt(ICacheToL2DataWidth.W)
+  val last = Bool()
+}
+
+class ICacheMemIO extends ICacheBundle {
+  val req = Decoupled(new ICacheMemReq)
+  val resp = Flipped(Decoupled(new ICacheMemResp))
+}
+
 class ICacheRefillReq extends ICacheBundle{
   val id = UInt((log2Ceil(NumMshrs) + 1).W)
   val refillInfo = new ICacheRefillInfo
@@ -27,10 +43,15 @@ class ICacheRefillReq extends ICacheBundle{
   val data = UInt(CachelineBits.W)
 }
 
-// way 要等 tag 读回来、s1 选定之后才有。MissUnit 的请求里不带。
 class ICacheRefillInfo extends ICacheBundle{
   val setIdx = UInt(SetIdxWidth.W)
   val wayMask = UInt(numWays.W)
+}
+
+class ICacheRefillIO extends ICacheBundle {
+  val req = Decoupled(new ICacheRefillReq)
+  // The array returns the request ID when it writes the line.
+  val done = Flipped(Valid(UInt((MshrIdxWidth + 1).W)))
 }
 
 class ICacheMissReq extends ICacheBundle{
@@ -83,40 +104,43 @@ class WayLookupEntry extends ICacheBundle{
 
 //MissUnit
 class MshrEntry extends ICacheBundle{
-  val states = Vec(2, MSHRState())
-  val refillWay = Vec(2, UInt(numWays.W))
-  val vSetIdx = UInt(SetIdxWidth.W)
-  val pTag = UInt(tagWidth.W)
+  val state = MSHRState()
+  val refillWay = UInt(numWays.W)
+  val setIdx = UInt(SetIdxWidth.W)
+  val tag = UInt(tagWidth.W)
 
-  def slotIdle(slot: Int): Bool = {
-    states(slot) === MSHRState.idle
-  }
-
-  def slotValid(slot: Int): Bool ={
-    !slotIdle(slot)
-  }
-
-  def slotIssue(slot: Int): Bool ={
-    states(slot) === MSHRState.issue
-  }
-
-  def slotResponse(slot: Int): Bool = {
-    states(slot) === MSHRState.response
-  }
-
-  def valid: Bool = {
-    slotValid(0) || slotValid(1)
-  }
+  def isIDLE: Bool = state === MSHRState.idle
+  def isPending: Bool = (state =/= MSHRState.idle) && (state =/= MSHRState.discard)
+  def isIssue: Bool = state === MSHRState.issue
 }
 
 object MSHRState extends ChiselEnum{
-  val idle, issue, response = Value
+  val idle, issue, response, refill, discard = Value
 }
 
 class MissDataBuffer extends ICacheBundle {
   val refill = Bool()
   val beats = UInt(ICacheToL2BeatWidth.W)
   val idx = UInt(log2Ceil(NumMshrs).W)
-  val line = Bool()
   val data = Vec(ICacheToL2BeatsPerLine, UInt(ICacheToL2DataWidth.W))
+}
+
+
+class MSHRLookupProbeIO extends ICacheBundle {
+  val setIdx = Output(UInt(SetIdxWidth.W))
+  val tag = Output(UInt(tagWidth.W))
+  val pendingLineWayOH = Input(UInt(numWays.W))
+}
+
+class MSHRFetchProbeIO extends ICacheBundle {
+  val setIdx = Output(UInt(SetIdxWidth.W))
+  val wayOH = Output(UInt(numWays.W))
+  val refillPending = Input(Bool())
+}
+
+
+class MSHRAllocReq extends ICacheBundle {
+  val setIdx = UInt(SetIdxWidth.W)
+  val tag = UInt(tagWidth.W)
+  val wayOH = UInt(numWays.W)
 }
