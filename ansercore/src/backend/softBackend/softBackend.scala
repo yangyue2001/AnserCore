@@ -2,14 +2,14 @@ package ansercore.backend.softBackend
 
 import chisel3._
 import chisel3.util._
-import ansercore.BackendToFrontendIO
-import ansercore.FrontendToBackendIO
+import ansercore.BackendFrontendIO
 import ansercore.frontend.ifu.predecode.PreDecodeHelper
 import ansercore.PrivMode
 import ansercore.frontend.FrontendExcept
 import ansercore.frontend.ftq.FTQPosition
 import ansercore.mmu.MMUCtr
 import ansercore.BackendRedirect
+import ansercore.BackendFetchAction
 import difftest.DiffArchCommit
 import difftest.DifftestModule
 
@@ -151,19 +151,19 @@ object IdealBackendDpi {
 class SoftBackend extends Module with PreDecodeHelper {
   class SoftBackendIO extends Bundle {
     val mmuCtr = Output(new MMUCtr)
-    val fromFrontend = Flipped(new FrontendToBackendIO)
-    val toFrontend = new BackendToFrontendIO
+    val frontend = new BackendFrontendIO
   }
   val io = IO(new SoftBackendIO)
 
   // alias
-  val instPort = io.fromFrontend.fromIFU.inst
-  val pred = io.fromFrontend.fromFTQ.predQueryResp
+  val instPort = io.frontend.fromIFU
+  val pred = io.frontend.predQuery(0).resp
   // 一组指令停在端口上，每拍提交一条。最后一条才把整组还给 IBuffer。
   val slotValid = VecInit(instPort.map(_.valid))
   val hasInst = slotValid.asUInt.orR
   val groupCount = PopCount(slotValid)
   val cursor = RegInit(0.U(log2Ceil(DecodeWidth).W))
+  val redirectValid = Wire(Bool())
   val backendReadyGO = Wire(Bool())
   val ready = Wire(Bool())
   ready := !hasInst || backendReadyGO
@@ -172,7 +172,7 @@ class SoftBackend extends Module with PreDecodeHelper {
   backendReadyGO := hasInst && cursor === lastSlot
   instPort.foreach(_.ready := ready)
 
-  val commitValid = hasInst && !reset.asBool
+  val commitValid = hasInst && !reset.asBool && !redirectValid
   val commitFTQPosition = Wire(new FTQPosition)
   val commitPacket = instPort(cursor).bits
   commitFTQPosition.ptr := commitPacket.ftqPtr
@@ -217,8 +217,9 @@ class SoftBackend extends Module with PreDecodeHelper {
   val committed = RegNext(commitValid, false.B)
   val commitIsRVC = isRVC(commitPacket.inst)
   val fallThroughPC = pred.cfiPC + Mux(commitIsRVC, 1.U, 2.U)
+  val committedFallThrough = RegEnable(bytePc(fallThroughPC), commitValid)
   val predictedCommit = RegNext(bytePc(Mux(pred.taken, pred.target, fallThroughPC)))
-  val positionCommit = RegNext(commitFTQPosition) // 查询打拍
+  val positionCommit = RegEnable(commitFTQPosition, commitValid)
 
 
   val actualCFI = RegEnable(getCFIType(commitPacket.inst, commitIsRVC).attribute, commitValid)
@@ -227,21 +228,27 @@ class SoftBackend extends Module with PreDecodeHelper {
   val wrongNext = committed && (dpi.arch_pc =/= predictedCommit || wrongDirection)
   // satp 改变或 FENCE.I 提交时，从实际的下一条 PC 重新取指。
   val flushNext = committed && dpi.flush
+  redirectValid := wrongNext || flushNext
   val redirectNext = Wire(new BackendRedirect)
   redirectNext.redirectPosition := positionCommit
-  redirectNext.taken := committed && dpi.taken
   redirectNext.target := dpi.arch_pc(vaddrWidth - 1, InstOffsetWidth)
-  redirectNext.mispredict := wrongNext
-  redirectNext.cfiAttribute := actualCFI
+  redirectNext.fetchAction := Mux(dpi.taken || dpi.arch_pc =/= committedFallThrough,
+    BackendFetchAction.useTarget, BackendFetchAction.nextInst)
+  redirectNext.mispredict := wrongNext && !actualCFI.isNone
 
-  io.toFrontend.commit.valid := committed
-  io.toFrontend.commit.bits := positionCommit
+  // Let the FTQ update the block end before it observes the redirected instruction's commit.
+  val redirectedCommit = RegNext(redirectValid, false.B)
+  io.frontend.commit.valid := (committed && !redirectValid) || redirectedCommit
+  io.frontend.commit.bits := positionCommit
 
   //s0查询
-  io.toFrontend.predQuery := commitFTQPosition
-  io.toFrontend.redirect.valid := wrongNext || flushNext
-  io.toFrontend.redirect.bits := redirectNext
-  io.toFrontend.fencei := committed && dpi.fencei
+  io.frontend.predQuery(0).req := commitFTQPosition
+  for (port <- 1 until NumPredQueryPorts) {
+    io.frontend.predQuery(port).req := 0.U.asTypeOf(new FTQPosition)
+  }
+  io.frontend.redirect.valid := redirectValid
+  io.frontend.redirect.bits := redirectNext
+  io.frontend.fencei := committed && dpi.fencei
 
   // The instruction already fetched with the old translation. Keep the new
   // privilege and satp for the cycles after this commit.

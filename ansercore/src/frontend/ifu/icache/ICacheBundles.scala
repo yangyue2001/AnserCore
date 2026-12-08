@@ -18,7 +18,7 @@ class ICacheMemResp extends ICacheBundle {
   val last = Bool()
 }
 
-class ICacheMemIO extends ICacheBundle {
+class ICacheL2IO extends ICacheBundle {
   val req = Decoupled(new ICacheMemReq)
   val resp = Flipped(Decoupled(new ICacheMemResp))
 }

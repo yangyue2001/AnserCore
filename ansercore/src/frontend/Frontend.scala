@@ -1,26 +1,21 @@
 package ansercore.frontend
 
 import chisel3._
-import chisel3.util._
 
-import ansercore.BackendToFrontendIO
-import ansercore.FrontendToBackendIO
+import ansercore.BackendFrontendIO
 import ansercore.FrontendMMUIO
 import ansercore.frontend.bpu.BPU
 import ansercore.frontend.bpu.BPUCtrl
 import ansercore.frontend.ftq.FTQ
 import ansercore.frontend.ifu.IFU
-import ansercore.frontend.ifu.icache.ICacheMemReq
-import ansercore.frontend.ifu.icache.ICacheMemResp
+import ansercore.frontend.ifu.icache.ICacheL2IO
 
 class Frontend extends FrontendModule {
   class FrontendIO extends FrontendBundle {
     val resetVector = Input(UInt(PCWidth.W))
     val mmu         = new FrontendMMUIO
-    val toBackend   = new FrontendToBackendIO
-    val fromBackend = Flipped(new BackendToFrontendIO)
-    val memReq      = Decoupled(new ICacheMemReq)
-    val memResp     = Flipped(Decoupled(new ICacheMemResp))
+    val backend     = Flipped(new BackendFrontendIO)
+    val l2          = new ICacheL2IO
   }
   val io = IO(new FrontendIO)
 
@@ -35,15 +30,13 @@ class Frontend extends FrontendModule {
 
   ftq.io.toIFU <> ifu.io.fromFTQ
   ftq.io.fromIFU <> ifu.io.toFTQ
-  ftq.io.fromBackend.commit <> io.fromBackend.commit
-  ftq.io.fromBackend.redirect <> io.fromBackend.redirect
-  ftq.io.fromBackend.predQuery := io.fromBackend.predQuery
-  io.toBackend.fromFTQ <> ftq.io.toBackend
+  ftq.io.backend.commit <> io.backend.commit
+  ftq.io.backend.redirect <> io.backend.redirect
+  ftq.io.backend.predQuery <> io.backend.predQuery
 
-  ifu.io.flush := io.fromBackend.redirect.valid
-  ifu.io.fencei := io.fromBackend.fencei
+  ifu.io.flush := io.backend.redirect.valid
+  ifu.io.fencei := io.backend.fencei
   io.mmu <> ifu.io.mmu
-  ifu.io.toBackend <> io.toBackend.fromIFU
-  ifu.io.memReq <> io.memReq
-  ifu.io.memResp <> io.memResp
+  ifu.io.toBackend <> io.backend.fromIFU
+  io.l2 <> ifu.io.l2
 }

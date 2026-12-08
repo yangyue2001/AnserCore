@@ -5,10 +5,10 @@ import chisel3.util._
 
 import utils.Mux1H
 import utils.SaturateCounter
-import ansercore.frontend.{FetchBlockEnd, CFIAttribute, CFIType, RASAction}
+import ansercore.frontend.{FetchBlockEnd, CFIAttribute, CFIType, FrontendHelper, RASAction}
 import ansercore.frontend.bpu.ftb.FTBEntry
 
-class UFTB extends UFTBModule with UFTBHelper{
+class UFTB extends UFTBModule with UFTBHelper with FrontendHelper {
   class UFTBIO extends UFTBBundle {
     val s1PC = Input(UInt(PCWidth.W))
     val prediction = Output(new FetchBlockEnd)

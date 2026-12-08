@@ -10,7 +10,7 @@ class ICacheMissUnit extends ICacheModule {
     val alloc = Flipped(Decoupled(new MSHRAllocReq))
     val lookupProbe = Flipped(new MSHRLookupProbeIO)
     val fetchProbe = Flipped(new MSHRFetchProbeIO)
-    val mem = new ICacheMemIO
+    val l2 = new ICacheL2IO
     val refill = new ICacheRefillIO
   }
   val io = IO(new ICacheMissUnitIO)
@@ -45,21 +45,21 @@ class ICacheMissUnit extends ICacheModule {
   val issueValid = !io.flush && issueEntries.orR
   val issueEntry = mshrs(issueIdx)
 
-  io.mem.req.valid := issueValid
-  io.mem.req.bits.id := issueIdx
-  io.mem.req.bits.addr := issueEntry.firstBeatAddr
+  io.l2.req.valid := issueValid
+  io.l2.req.bits.id := issueIdx
+  io.l2.req.bits.addr := issueEntry.firstBeatAddr
 
   //-----------------------memory response and refill-----------------//
-  val resp = io.mem.resp.bits
+  val resp = io.l2.resp.bits
   val respIdx = if (NumMshrs == 1) 0.U else resp.id(MshrIdxWidth - 1, 0)
   val discardResp = io.flush || mshrs(respIdx).state === MSHRState.discard
   // The memory port returns the beats of a line together, starting at beat zero.
-  io.mem.resp.ready := discardResp || (!buffer.refill && (buffer.beats === 0.U || resp.id === buffer.idx))
-  val lastBeatFire = io.mem.resp.fire && resp.last
+  io.l2.resp.ready := discardResp || (!buffer.refill && (buffer.beats === 0.U || resp.id === buffer.idx))
+  val lastBeatFire = io.l2.resp.fire && resp.last
   when(io.flush || refillFire) {
     buffer.refill := false.B
     buffer.beats := 0.U
-  }.elsewhen(io.mem.resp.fire && !discardResp) {
+  }.elsewhen(io.l2.resp.fire && !discardResp) {
     buffer.idx := respIdx
     buffer.data(buffer.beats) := resp.data
     buffer.beats := buffer.beats + 1.U
@@ -93,7 +93,7 @@ class ICacheMissUnit extends ICacheModule {
           }
         }
         is(MSHRState.issue) {
-          when(io.mem.req.fire && issueIdx === idx.U) { entry.state := MSHRState.response }
+          when(io.l2.req.fire && issueIdx === idx.U) { entry.state := MSHRState.response }
         }
         is(MSHRState.response) {
           when(receivedLast) { entry.state := MSHRState.refill }

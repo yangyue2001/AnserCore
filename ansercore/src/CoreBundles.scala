@@ -3,12 +3,12 @@ package ansercore
 import chisel3._
 import chisel3.util._
 import ansercore.frontend.ftq.FTQPosition
-import ansercore.frontend.IFUToBackendIO
+import ansercore.frontend.ifu.ibuffer.InstPacket
 import ansercore.mmu.l1Tlb.{ITlbReq, ITLBResp, TLBAccessIO}
 import ansercore.mmu.pmp.PMPQueryIO
 import ansercore.mmu.pma.PMAQueryIO
 import ansercore.frontend.CFIAttribute
-import ansercore.frontend.FTQToBackendIO
+import ansercore.frontend.FTQPredQueryIO
 
 class TopToFrontendIO extends AnserBundle{
   val resetVector = Output(UInt(PCWidth.W))
@@ -16,17 +16,12 @@ class TopToFrontendIO extends AnserBundle{
 }
 
 
-class BackendToFrontendIO extends AnserBundle{
-  val fencei = Output(Bool())
-  val commit = Valid(new FTQPosition)
-  val redirect = Valid(new BackendRedirect)
-  val predQuery = Output(new FTQPosition)
-}
-
-
-class FrontendToBackendIO extends AnserBundle {
-  val fromIFU = new IFUToBackendIO
-  val fromFTQ = new FTQToBackendIO
+class BackendFrontendIO extends AnserBundle {
+  val fencei    = Output(Bool())
+  val commit    = Valid(new FTQPosition)
+  val redirect  = Valid(new BackendRedirect)
+  val predQuery = Vec(NumPredQueryPorts, new FTQPredQueryIO)
+  val fromIFU   = Flipped(Vec(DecodeWidth, Decoupled(new InstPacket)))
 }
 
 

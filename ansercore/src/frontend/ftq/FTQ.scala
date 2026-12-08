@@ -9,8 +9,7 @@ import ansercore.frontend.IFUToFTQIO
 import ansercore.frontend.FTQToIFUIO
 import ansercore.BackendFetchAction
 import ansercore.frontend.{CFIAttribute, CFIType, FetchBlock, FetchBlockEnd, RASAction}
-import ansercore.frontend.BackendToFTQIO
-import ansercore.frontend.FTQToBackendIO
+import ansercore.frontend.BackendFTQIO
 import ansercore.frontend.bpu.BPURedirectAction
 import firtoolresolver.shaded.coursier.Fetch
 
@@ -23,15 +22,13 @@ class FTQ extends FTQModule with HasCircularQueuePtrHelper with FTQHelper {
     val fromIFU = Flipped(new IFUToFTQIO)
     val toIFU = new FTQToIFUIO
 // ftq <=> backend
-    val fromBackend = Flipped(new BackendToFTQIO)
-    val toBackend = new FTQToBackendIO
+    val backend = Flipped(new BackendFTQIO)
   }
 
   val io = IO(new FTQIO)
 //---------------alias----------------------------//
   val fromBPU = io.fromBPU
   val fromIFU = io.fromIFU
-  val fromBackend = io.fromBackend
   //BPU s1
   val s1FetchValid = fromBPU.s1FetchStartPC.valid
   val s1Fire = fromBPU.s1FetchStartPC.fire
@@ -41,10 +38,10 @@ class FTQ extends FTQModule with HasCircularQueuePtrHelper with FTQHelper {
   val s3Update = fromBPU.s3Update.bits
   val s3FTQPtr = s3Update.ftqPtr
   //backend
-  val backendCommitValid = fromBackend.commit.valid
-  val backendCommit = fromBackend.commit.bits
-  val backendRedirectValid = fromBackend.redirect.valid
-  val backendRedirect = fromBackend.redirect.bits
+  val backendCommitValid = io.backend.commit.valid
+  val backendCommit = io.backend.commit.bits
+  val backendRedirectValid = io.backend.redirect.valid
+  val backendRedirect = io.backend.redirect.bits
   val backendRedirectPtr = backendRedirect.redirectPosition.ptr
   //predecode
   val predecodeValid = fromIFU.predecodeUpdate.valid
@@ -275,12 +272,14 @@ class FTQ extends FTQModule with HasCircularQueuePtrHelper with FTQHelper {
   io.toBPU.redirect.bits.checkpoint.ras := Mux(useS3Checkpoint, s3Update.meta.ras, redirectEntry.spec.rasCheckpoint)
 
 //to Backend
-  val queryPos    = fromBackend.predQuery
-  val queryEntry  = ftqEntries(queryPos.ptr.value)
-  val queryStart  = queryEntry.fetchBlock.startPC
-  val queryOffset = queryPos.offset
-  val queryRVC    = queryEntry.isRVC(queryOffset)
-  io.toBackend.predQueryResp.cfiPC := cfiPC(queryStart, queryOffset, queryRVC)
-  io.toBackend.predQueryResp.taken := queryEntry.fetchBlock.end.taken && queryOffset === queryEntry.fetchBlock.end.endOffset
-  io.toBackend.predQueryResp.target := queryEntry.fetchBlock.end.target
+  for (port <- 0 until NumPredQueryPorts) {
+    val queryPos = io.backend.predQuery(port).req
+    val queryEntry = ftqEntries(queryPos.ptr.value)
+    val queryEnd = queryEntry.fetchBlock.end
+    val queryOffset = queryPos.offset
+    val queryRVC = queryEntry.isRVC(queryOffset)
+    io.backend.predQuery(port).resp.cfiPC := cfiPC(queryEntry.fetchBlock.startPC, queryOffset, queryRVC)
+    io.backend.predQuery(port).resp.taken := queryEnd.taken && queryOffset === queryEnd.endOffset
+    io.backend.predQuery(port).resp.target := queryEnd.target
+  }
 }

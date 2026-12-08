@@ -45,7 +45,6 @@ class ITTAGE extends ITTAGEModule with ITTAGEHelper {
 //----------------------train s0--------------------------------------//
   val s0Train = io.ittageTrain.bits
   val s0TrainValid = io.ittageTrain.valid
-  val s0TrainReady = !(s2TrainValid && (s2TrainBank === s0TrainBank))
   val s0TrainPC = s0Train.startPC
   val s0TrainPHR = s0Train.phr
   val s0TrainBank = getBankMask(s0TrainPC)
@@ -78,6 +77,7 @@ class ITTAGE extends ITTAGEModule with ITTAGEHelper {
   }
 
   val s2TrainBank = getBankMask(s2TrainPC)
+  val s0TrainReady = !(s2TrainValid && s2TrainBank === s0TrainBank)
   val s2TrainTags = getTags(s2TrainPC, s2TrainPHR)
   val s2TrainUseAltOnNaIdx = s2TrainPC(UseAltOnNaIdxWidth - 1, 0)
   val s2TrainTargetInPCRegion = getRegion(s2TrainTarget) === getRegion(s2TrainPC)
@@ -232,6 +232,7 @@ class ITTAGE extends ITTAGEModule with ITTAGEHelper {
 
 //----------------------output----------------------------------------//
   io.predictReq.ready := s0PredictReady
+  io.ittageTrain.ready := s0TrainReady
   io.resetDown := resetDown
   io.meta := meta
   io.prediction := prediction

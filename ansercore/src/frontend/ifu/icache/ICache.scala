@@ -11,7 +11,7 @@ class ICache extends ICacheModule {
     val flush = Input(Bool())
     val lookup = Flipped(new ICacheLookupIO)
     val fetch = Flipped(new ICacheFetchIO)
-    val mem = new ICacheMemIO
+    val l2 = new ICacheL2IO
   }
   val io = IO(new ICacheIO)
   val array = Module(new ICacheArray)
@@ -19,7 +19,7 @@ class ICache extends ICacheModule {
 
   array.io.fencei := io.fencei
   mshrUnit.io.flush := io.flush
-  io.mem <> mshrUnit.io.mem
+  io.l2 <> mshrUnit.io.l2
   mshrUnit.io.lookupProbe <> io.lookup.mshrProbe
   mshrUnit.io.fetchProbe <> io.fetch.mshrProbe
   mshrUnit.io.alloc.valid := io.lookup.mshrAlloc.valid

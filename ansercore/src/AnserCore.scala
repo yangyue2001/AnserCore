@@ -34,10 +34,8 @@ class AnserCore(
   frontend.io.resetVector := (resetByte >>> 1).U(PCWidth.W)
   mmu.io.mmuCtr           := backend.io.mmuCtr
   mmu.io.frontend <> frontend.io.mmu
-  backend.io.fromFrontend <> frontend.io.toBackend
-  frontend.io.fromBackend <> backend.io.toFrontend
-  bridge.io.memReq <> frontend.io.memReq
-  bridge.io.memResp <> frontend.io.memResp
+  backend.io.frontend <> frontend.io.backend
+  bridge.io.icache <> frontend.io.l2
   forwardMaster(io, bridge.io.axi)
 
   // Both ports are masters, so <> would tie two outputs together.

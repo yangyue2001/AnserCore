@@ -82,14 +82,13 @@ class LookupPipe extends IFUModule with HasICacheParameters with ICacheHelper wi
   io.wayLookupProbe.wayOH := s2AllocWayOH
   val s2WayLookupBlocksReplacement = io.wayLookupProbe.conflict
 
-  // A fresh miss reserves its way on the same edge that queues the lookup result.
-  val s2Active = s2Valid && !s2Flushed
-  io.cache.mshrAlloc.valid := s2Active && s2NeedsAlloc && !s2WayLookupBlocksReplacement && io.wayLookup.ready
+  // Keep the bypass and allocation probe available to the Fetch S2 that can generate flush.
+  io.cache.mshrAlloc.valid := s2Valid && s2NeedsAlloc && !s2WayLookupBlocksReplacement && io.wayLookup.ready
   io.cache.mshrAlloc.bits.setIdx := s2SetIdx
   io.cache.mshrAlloc.bits.tag := s2Tag
   io.cache.mshrAlloc.bits.wayOH := s2AllocWayOH
 
-  io.wayLookup.valid := s2Active && (!s2NeedsAlloc || (!s2WayLookupBlocksReplacement && io.cache.mshrAlloc.ready))
+  io.wayLookup.valid := s2Valid && (!s2NeedsAlloc || (!s2WayLookupBlocksReplacement && io.cache.mshrAlloc.ready))
   val s2WayOH = Mux(s2MshrHit, s2MshrHitWayOH, Mux(s2CacheHit, s2CacheHitWayOH, s2AllocWayOH))
   io.wayLookup.bits.wayLookupInfo.cacheInfo.vSetIdx := s2SetIdx
   io.wayLookup.bits.wayLookupInfo.cacheInfo.wayMask := s2WayOH
@@ -100,6 +99,6 @@ class LookupPipe extends IFUModule with HasICacheParameters with ICacheHelper wi
 
   val s2Fire = io.wayLookup.fire
   s2Ready := !s2Valid || s2Flushed || s2Fire
-  io.cache.s2Hit.valid := s2Fire && s2UsesCache && s2CacheHit
+  io.cache.s2Hit.valid := s2Fire && !s2Flushed && s2UsesCache && s2CacheHit
   io.cache.s2Hit.bits := s2CacheHitWayOH
 }

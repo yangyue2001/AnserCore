@@ -24,7 +24,7 @@ class ITLBResp extends L1TlbResp{
 
 }
 
-// A valid request selects the translation result sampled in the same cycle.
+// A valid request updates the response on the next cycle. Idle cycles hold the response.
 class TLBAccessIO[Req <: L1TlbReq, Resp <: L1TlbResp](reqType: Req, respType: Resp) extends L1TlbBundle {
   val req = Valid(reqType)
   val resp = Input(respType)

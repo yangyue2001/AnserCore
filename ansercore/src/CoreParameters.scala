@@ -16,6 +16,7 @@ case class Parameters(
   //backend
   decodeWidth: Int = 4,
   numROBEntrys: Int = 32,
+  numPredQueryPorts: Int = 1,
   //mmu
   isaPMPNum: Int = 64,
   impPMPNum: Int = 32,
@@ -49,6 +50,7 @@ trait HasAnserParameters{
   //BackEnd
   def DecodeWidth = p.decodeWidth
   def RobIdxWidth = log2Ceil(p.numROBEntrys)
+  def NumPredQueryPorts = p.numPredQueryPorts
 
   //MMU
   def PageOffsetWidth = MMUConstant.PageOffsetWidth

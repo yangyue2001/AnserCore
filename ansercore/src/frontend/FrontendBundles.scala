@@ -7,9 +7,7 @@ import ansercore.frontend.bpu._
 import ansercore.frontend.ifu._
 import ansercore.frontend.ftq._
 import ansercore.frontend.ifu.predecode.PredecodeInfo
-import ansercore.frontend.ifu.ibuffer.InstPacket
 import ansercore.BackendRedirect
-import ansercore.FrontendToBackendIO
 
 class BPUToFTQIO extends FrontendBundle{
   val s1FetchStartPC = Decoupled(UInt(PCWidth.W))
@@ -52,26 +50,22 @@ class IFUToFTQIO extends FrontendBundle with HasFTQParameters {
 }
 
 
-class IFUToBackendIO extends FrontendBundle{
-  val inst = Vec(DecodeWidth, Decoupled(new InstPacket))
-}
-
-
 class FTQPredQueryResp extends FrontendBundle {
   val cfiPC  = UInt(PCWidth.W)
   val taken  = Bool()
   val target = UInt(PCWidth.W)
 }
 
-class BackendToFTQIO extends FrontendBundle {
-  val commit    = Valid(new FTQPosition)
-  val redirect  = Valid(new BackendRedirect)
-  val predQuery = Output(new FTQPosition)
+// Viewed from the requester. Each port returns the prediction combinationally.
+class FTQPredQueryIO extends FrontendBundle {
+  val req  = Output(new FTQPosition)
+  val resp = Input(new FTQPredQueryResp)
 }
 
-
-class FTQToBackendIO extends FrontendBundle{
-  val predQueryResp = Output(new FTQPredQueryResp)
+class BackendFTQIO extends FrontendBundle {
+  val commit    = Valid(new FTQPosition)
+  val redirect  = Valid(new BackendRedirect)
+  val predQuery = Vec(NumPredQueryPorts, new FTQPredQueryIO)
 }
 
 

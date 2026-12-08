@@ -44,7 +44,7 @@ class BPU extends BPUModule {
   // 训练占用读端口时，保存本拍选中的地址，下次读成功才送入 S1。
   val pendingPC = RegInit(io.resetVector)
   val s0PC = MuxCase(pendingPC, Seq(
-    redirectValid -> redirect.fetchBlock.nextPC,
+    redirectValid -> redirect.restartPC,
     s3Override -> s3Prediction.nextPC,
     s2Override -> s2Prediction.nextPC,
     s1Fire -> s1Prediction.nextPC,
@@ -80,16 +80,16 @@ class BPU extends BPUModule {
   }
 
   // S1 发起间接跳转查询，S3 按最终 CFI 选用结果。
-  val ftqReady = io.toFTQ.s1FetchBlock.ready
+  val ftqReady = io.toFTQ.s1FetchStartPC.ready
   val s1NeedITTAGE = s1CFI.needITTAGE && !s1UseRASTarget
   val s1CanGo = !s1NeedITTAGE || ittage.io.predictReq.ready
   val s1ValidOut = s1Valid && !s1Flush && s1CanGo
 
-  s1Fire := io.toFTQ.s1FetchBlock.fire
+  s1Fire := io.toFTQ.s1FetchStartPC.fire
   s1Ready := !s1Valid || s1Flush || s1CanGo && ftqReady
 
-  io.toFTQ.s1FetchBlock.valid := s1ValidOut
-  io.toFTQ.s1FetchBlock.bits := s1Prediction
+  io.toFTQ.s1FetchStartPC.valid := s1ValidOut
+  io.toFTQ.s1FetchStartPC.bits := s1PC
 
   ftb.io.s1PredictFire := s1Fire
   tage.io.s1Fire := s1Fire
@@ -108,7 +108,8 @@ class BPU extends BPUModule {
   val s2Valid = RegNext(s1Fire, false.B)
   val s2Flush = redirectValid || s3Override
   val s2PreviousPrediction = RegEnable(s1Prediction, s1Fire)
-  val s2PreviousUsedRAS = RegEnable(s1UseRASTarget, s1Fire) // 其实没有用
+  val s2PreviousUsedRAS = RegEnable(s1UseRASTarget, s1Fire)
+  val s2ITTAGERead = RegEnable(s1NeedITTAGE, s1Fire)
   val s2FTQPtr = RegEnable(io.fromFTQ.bpuPtr, s1Fire)
   val s2PredictionFoldedPHR = RegEnable(s1PredictionFoldedPHR, s1Fire)
   val s2RASCheckpoint = RegEnable(ras.io.checkpoint, s1Fire)
@@ -163,14 +164,17 @@ class BPU extends BPUModule {
   val s3TAGEMeta = RegEnable(tage.io.meta, s2Fire)
   val s3FTQPtr = RegEnable(s2FTQPtr, s2Fire)
   val s3Previous = RegEnable(s2Prediction, s2Fire)
+  val s3ITTAGERead = RegEnable(s2ITTAGERead, s2Fire)
   val s3ITTAGEPHR = RegEnable(ITTAGEAllFoldedHistories.fromPHR(s2PredictionFoldedPHR), s2Fire)
-  val s3Flush = redirectValid
-  val s3ValidOut = s3Valid && !s3Flush
-  val s3Fire = s3ValidOut
 
-
-  val s3PredictionEnd = Wire(new FetchBlockEnd)
+  val s3UseITTAGE = s3ITTAGERead && s3Previous.end.cfiAttribute.needITTAGE &&
+    ittage.io.prediction.targetValid
   s3Prediction.startPC := s3Previous.startPC
+  s3Prediction.end.endOffset := s3Previous.end.endOffset
+  s3Prediction.end.taken := s3Previous.end.taken
+  s3Prediction.end.cfiAttribute := s3Previous.end.cfiAttribute
+  s3Prediction.end.target := Mux(s3UseITTAGE, ittage.io.prediction.target, s3Previous.end.target)
+  s3Override := s3Valid && s3Prediction.end.taken && s3Prediction.end.target =/= s3Previous.end.target
   ittage.io.s3PC := s3Prediction.startPC
   ittage.io.s3PHR := s3ITTAGEPHR
 
@@ -187,9 +191,11 @@ class BPU extends BPUModule {
   ras.io.recovery.valid := recoverValid
   ras.io.recovery.bits := RASRecovery(recoverBlock, recoveryRASCheckpoint)
 
-  io.toFTQ.s3Update.valid := s3Fire
+  // FTQ can use this result during the same predecode that requests a redirect.
+  io.toFTQ.s3Update.valid := s3Valid
   io.toFTQ.s3Update.bits.ftqPtr := s3FTQPtr
-  io.toFTQ.s3Update.bits.s3Override := s3Override
+  io.toFTQ.s3Update.bits.end := s3Prediction.end
+  io.toFTQ.s3Update.bits.overridesPrevious := s3Override
   io.toFTQ.s3Update.bits.meta.ftb := s3FTBMeta
   io.toFTQ.s3Update.bits.meta.tage := s3TAGEMeta
   io.toFTQ.s3Update.bits.meta.ittage:= ittage.io.meta

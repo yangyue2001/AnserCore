@@ -10,8 +10,7 @@ import chisel3._
 import chisel3.util._
 
 import ansercore.HasAnserParameters
-import ansercore.frontend.ifu.icache.ICacheMemReq
-import ansercore.frontend.ifu.icache.ICacheMemResp
+import ansercore.frontend.ifu.icache.ICacheL2IO
 import device.axi.AXI4
 import device.axi.AXI4MasterIO
 import device.axi.AXI4Params
@@ -31,9 +30,8 @@ class ICacheToAXI(params: AXI4Params) extends Module with HasAnserParameters {
   )
 
   val io = IO(new Bundle {
-    val memReq  = Flipped(Decoupled(new ICacheMemReq))
-    val memResp = Decoupled(new ICacheMemResp)
-    val axi     = new AXI4MasterIO(params)
+    val icache = Flipped(new ICacheL2IO)
+    val axi    = new AXI4MasterIO(params)
   })
 
   val axiBeats   = CachelineBytes / params.beatBytes
@@ -43,7 +41,7 @@ class ICacheToAXI(params: AXI4Params) extends Module with HasAnserParameters {
   val sIdle :: sAddr :: sData :: sBeat0 :: sBeat1 :: Nil = Enum(5)
   val state = RegInit(sIdle)
 
-  val reqId     = Reg(UInt(io.memReq.bits.id.getWidth.W))
+  val reqId     = Reg(UInt(io.icache.req.bits.id.getWidth.W))
   val critical  = Reg(Bool())
   val lineAddr  = Reg(UInt(params.addrBits.W))
   val beats     = Reg(Vec(axiBeats, UInt(params.dataBits.W)))
@@ -59,10 +57,10 @@ class ICacheToAXI(params: AXI4Params) extends Module with HasAnserParameters {
   io.axi.w.bits   := 0.U.asTypeOf(io.axi.w.bits)
   io.axi.b.ready  := true.B
 
-  io.memReq.ready := state === sIdle
-  when(io.memReq.fire) {
-    val beatAddr = io.memReq.bits.addr
-    reqId    := io.memReq.bits.id
+  io.icache.req.ready := state === sIdle
+  when(io.icache.req.fire) {
+    val beatAddr = io.icache.req.bits.addr
+    reqId    := io.icache.req.bits.id
     critical := beatAddr(0)
     lineAddr := fit(Cat(beatAddr(beatAddr.getWidth - 1, 1), 0.U(6.W)))
     state    := sAddr
@@ -97,11 +95,11 @@ class ICacheToAXI(params: AXI4Params) extends Module with HasAnserParameters {
   val firstHalf  = Mux(critical, high, low)
   val secondHalf = Mux(critical, low, high)
 
-  io.memResp.valid     := state === sBeat0 || state === sBeat1
-  io.memResp.bits.id   := reqId
-  io.memResp.bits.data := Mux(state === sBeat1, secondHalf, firstHalf)
-  io.memResp.bits.last := state === sBeat1
-  when(io.memResp.fire) {
+  io.icache.resp.valid     := state === sBeat0 || state === sBeat1
+  io.icache.resp.bits.id   := reqId
+  io.icache.resp.bits.data := Mux(state === sBeat1, secondHalf, firstHalf)
+  io.icache.resp.bits.last := state === sBeat1
+  when(io.icache.resp.fire) {
     state := Mux(state === sBeat0, sBeat1, sIdle)
   }
 }
