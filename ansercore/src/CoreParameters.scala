@@ -39,7 +39,7 @@ trait HasAnserParameters{
   def hartIdWidth = p.hartIdWidth
   def paddrWidth = p.paddrBits
   def InstOffsetWidth = CoreConstant.InstOffsetWidth
-  def pcWidth = vaddrWidth - InstOffsetWidth
+  def PCWidth = vaddrWidth - InstOffsetWidth
 
   def FrontendBlockBytes = p.frontendParameters.frontendBlockBytes
   def MinInstBytes = CoreConstant.MinInstBytes

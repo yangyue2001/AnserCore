@@ -10,9 +10,14 @@ class PMAReq extends MMUBundle{
 }
 
 class PMAResp extends MMUBundle {
-  val ld     = Bool()
-  val st     = Bool()
-  val instr  = Bool()
+  val allowLoad     = Bool()
+  val allowStore     = Bool()
+  val allowFetch  = Bool()
   val cacheable = Bool()
   val memory    = Bool()
+}
+
+class PMAQueryIO extends MMUBundle {
+  val pAddr = Output(UInt(paddrWidth.W))
+  val resp = Input(new PMAResp)
 }

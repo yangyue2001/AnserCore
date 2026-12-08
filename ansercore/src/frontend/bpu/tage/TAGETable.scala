@@ -55,12 +55,13 @@ class TAGETable(implicit info: TAGETableInfo) extends TAGEModule with TAGEHelper
       val writeWay = if (NumWays == 1) trainWriteHit else trainWriteHit && trainWriteReq.wayOH.get(wayIdx)
       entry.io.en := writeWay || trainReadHit || predictReadHit
       entry.io.wen := writeWay
+      entry.io.updateHeldOnWrite.get := false.B
       entry.io.addr := utils.Mux1H(Seq(
         predictReadHit -> predictReadReq.setIdx,
         trainReadHit -> trainReadReq.setIdx,
         writeWay -> trainWriteReq.setIdx,
       ))
-      entry.io.wdata := trainWriteReq.entry
+      entry.io.wdata := trainWriteReq.entries(wayIdx)
     }
   }
 
@@ -68,13 +69,8 @@ class TAGETable(implicit info: TAGETableInfo) extends TAGEModule with TAGEHelper
     bank.map(_.io.rdata)
   }
 
-  if (NumWays == 1) {
-    assignBankRead(Seq(io.readResp.entry.get), readData, predictReadReq.bankMask, predictReadReqValid)
-    assignBankRead(Seq(io.trainReadResp.entry.get), readData, trainReadReq.bankMask, trainReadReqValid)
-  } else {
-    assignBankRead(io.readResp.entries.get, readData, predictReadReq.bankMask, predictReadReqValid)
-    assignBankRead(io.trainReadResp.entries.get, readData, trainReadReq.bankMask, trainReadReqValid)
-  }
+  assignBankRead(io.readResp.byWay, readData, predictReadReq.bankMask, predictReadReqValid)
+  assignBankRead(io.trainReadResp.byWay, readData, trainReadReq.bankMask, trainReadReqValid)
 
   io.resetDown := entrySram(0)(0).io.resetDown.get
 }
@@ -119,6 +115,7 @@ class TAGEBase extends TAGEModule with TAGEHelper {
       val writeBr = trainWriteHit && trainWriteReq.brMask(brIdx)
       base.io.en := writeBr || trainReadHit || predictReadHit
       base.io.wen := writeBr
+      base.io.updateHeldOnWrite.get := false.B
       base.io.addr := utils.Mux1H(Seq(
         predictReadHit -> predictReadReq.setIdx,
         trainReadHit -> trainReadReq.setIdx,

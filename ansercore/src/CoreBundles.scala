@@ -4,17 +4,14 @@ import chisel3._
 import chisel3.util._
 import ansercore.frontend.ftq.FTQPosition
 import ansercore.frontend.IFUToBackendIO
-import ansercore.mmu.l1Tlb.ITlbReq
-import ansercore.mmu.l1Tlb.ITLBResp
-import ansercore.mmu.pmp.PMPReq
-import ansercore.mmu.pmp.PMPResp
-import ansercore.mmu.pma.PMAReq
-import ansercore.mmu.pma.PMAResp
+import ansercore.mmu.l1Tlb.{ITlbReq, ITLBResp, TLBAccessIO}
+import ansercore.mmu.pmp.PMPQueryIO
+import ansercore.mmu.pma.PMAQueryIO
 import ansercore.frontend.CFIAttribute
 import ansercore.frontend.FTQToBackendIO
 
 class TopToFrontendIO extends AnserBundle{
-  val resetVector = Output(UInt(pcWidth.W))
+  val resetVector = Output(UInt(PCWidth.W))
   val hartId = Output(UInt(hartIdWidth.W))
 }
 
@@ -33,31 +30,26 @@ class FrontendToBackendIO extends AnserBundle {
 }
 
 
-class FrontendToMMUIO extends AnserBundle{
-  val itlbReq = Valid(UInt(vpnWidth.W))
-  val pmpReq = Output(UInt(paddrWidth.W))
-  val pmaReq = Output(UInt(paddrWidth.W))
-
-}
-
-class MMUToFrontendIO extends AnserBundle{
-  val itlbResp = Output(new ITLBResp)
-  val pmpResp = Output(new PMPResp)
-  val pmaResp = Output(new PMAResp)
+class FrontendMMUIO extends AnserBundle {
+  val itlb = new TLBAccessIO(new ITlbReq, new ITLBResp)
+  val pmp = new PMPQueryIO
+  val pma = new PMAQueryIO
 }
 
 
 // FrontEnd <=> BackEnd
 class BackendRedirect extends AnserBundle{
   val redirectPosition = new FTQPosition
-  val target = UInt(pcWidth.W)
-  val taken = Bool()
+  val target = UInt(PCWidth.W)
+  val fetchAction = BackendFetchAction()
   val mispredict = Bool()
-  val cfiAttribute = new CFIAttribute
+
+  def actualTaken: Bool = mispredict && (fetchAction === BackendFetchAction.useTarget)
 }
 
-
-
+object BackendFetchAction extends ChiselEnum {
+  val replayInst, nextInst, useTarget, waitForResume = Value
+}
 
 object PrivMode extends ChiselEnum{
   val uMode = Value("b00".U(2.W))

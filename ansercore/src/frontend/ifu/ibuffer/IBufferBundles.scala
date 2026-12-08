@@ -11,9 +11,6 @@ class IBufferEntry extends IBufferBundle{
   val slot = UInt(16.W)
   val instEnd = Bool()
   val isLastInFetchBlock = Bool()
-  // 入队时记下所属块。跨块指令不能靠后面重新数块尾，否则后面的槽会配到旧 FTQ。
-  val ftqPtr = new FTQPtr
-  val offset = UInt(FetchBlockOffsetWidth.W)
 }
 
 class IBufferExceptionEntry extends IBufferBundle{
@@ -23,6 +20,7 @@ class IBufferExceptionEntry extends IBufferBundle{
 }
 
 class InstPacket extends IBufferBundle{
+  // For a 16-bit instruction, only inst(15, 0) is meaningful.
   val inst = UInt(32.W)
   val isLastInFetchBlock = Bool()
   val ftqPtr= new FTQPtr

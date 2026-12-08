@@ -12,10 +12,12 @@ case class ICacheParameters(
   replacement: String = "plru",
   //mshr
   mshrSize: Int = 8,
-  //waylookup
-  wayLookupSize: Int = 16,
+  // SRAM banking
+  dataBankBytes: Int = 16, // bytes per bank in one cacheline
+  tagNumBanks: Int = 1,    // interleave sets across tag banks
 ){
   require(nWays > 1)
+  require(tagNumBanks > 0 && isPow2(tagNumBanks), "tagNumBanks must be a positive power of two")
   require(
     Seq("random", "lru", "plru").contains(replacement),
     "replacement must be random, lru, or plru",
@@ -25,8 +27,7 @@ case class ICacheParameters(
 trait HasICacheParameters extends HasIFUParameters{
   def icacheParameters = ifuParameters.icache
 
-  def TagNumBanks = ICacheConstant.TagNumBanks
-  def DataNumBanks = ICacheConstant.DataNumBanks
+  def TagNumBanks = icacheParameters.tagNumBanks
 
   def numWays = icacheParameters.nWays
   def numSets = icacheParameters.sizeKB * 1024 / CachelineBytes / numWays
@@ -34,9 +35,7 @@ trait HasICacheParameters extends HasIFUParameters{
   def perSetReplacement = replacement != "random"
 
   def SetIdxWidth = log2Ceil(numSets) // cacheline
-  def WayIdxWidth = log2Ceil(numWays)
   def OffsetWidth = log2Ceil(CachelineBytes)
-  def LineAddrWidth = paddrWidth - OffsetWidth
 
   def TagBankIdxWidth = log2Ceil(TagNumBanks)
 
@@ -49,25 +48,20 @@ trait HasICacheParameters extends HasIFUParameters{
   require(isPow2(numSets), "numSets must be a power of two")
   require(numSets % TagNumBanks == 0, "numSets must be divisible by TagNumBanks")
 
-  def TagSetIdxWidth = SetIdxWidth - TagBankIdxWidth
-  def DataSetIdxWidth = SetIdxWidth
-  def tagWidth = if(HasVaddrAlias) {paddrWidth - PageOffsetWidth} else {paddrWidth - SetIdxWidth - OffsetWidth}
-  def DataWidth = CachelineBits / DataNumBanks
-  def DataBankBytes = DataWidth / 8
-  def DataBankOffWidth = log2Ceil(DataBankBytes)
-  def DataBankIdxWidth = log2Ceil(DataNumBanks)
-  def FetchByteWidth = log2Ceil(FrontendBlockBytes + 1)
-  // 对齐时 24B 占 3 个 8B bank，不对齐会再多占 1 个。
-  def FetchBankCount = (FrontendBlockBytes + DataBankBytes - 1) / DataBankBytes
-  def FetchBankCountMax = FetchBankCount + 1
+  def TagWidth = if(HasVaddrAlias) {paddrWidth - PageOffsetWidth} else {paddrWidth - SetIdxWidth - OffsetWidth}
 
-  require(TagNumBanks > 1)
-  require(CachelineBits % DataNumBanks == 0, "data banks must cover a cacheline")
+  def DataBankBytes = icacheParameters.dataBankBytes
+  require(DataBankBytes > 0 && CachelineBytes % DataBankBytes == 0, "data banks must evenly divide a cacheline")
+  require(DataBankBytes % MinInstBytes == 0, "a data bank must contain whole instruction slots")
+  def DataNumBanks = CachelineBytes / DataBankBytes
+  def DataWidth = DataBankBytes * 8
 
-
-  //wayLookup
-  def WayLookupSize = icacheParameters.wayLookupSize
-  def WayLookupWidth = log2Ceil(WayLookupSize)
+  // 从首个 bank 的最后一个半字开始取指，窗口截到当前 cacheline 末尾。
+  def FetchBankCountMax = {
+    val startByte = DataBankBytes - MinInstBytes
+    val lastByte = (startByte + FrontendBlockBytes).min(CachelineBytes) - 1
+    lastByte / DataBankBytes + 1
+  }
 
   //mshr
   def NumMshrs = icacheParameters.mshrSize

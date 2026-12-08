@@ -45,6 +45,7 @@ class ITTAGETable(implicit info: TAGETableInfo) extends ITTAGEModule with ITTAGE
       val writeValid = if (NumWays == 1) trainWriteHit else trainWriteHit && trainWriteReq.wayOH.get(wayIdx)
       entry.io.en := writeValid || trainRead || predictRead
       entry.io.wen := writeValid
+      entry.io.updateHeldOnWrite.get := false.B
       entry.io.addr := Mux1H(Seq(
         predictRead -> predictReadReq.setIdx,
         trainRead -> trainReadReq.setIdx,

@@ -3,7 +3,7 @@ package ansercore.frontend.bpu.ftb
 import chisel3._
 import chisel3.util._
 import utils.Mux1H
-import ansercore.frontend.{CFITypte, FetchBlock, RASAction}
+import ansercore.frontend.{CFIType, FetchBlock, RASAction}
 
 
 trait FTBHelper {
@@ -84,14 +84,14 @@ trait FTBHelper {
     newTailSlot.tarStat := status
 
     val oldBrAsTail = Wire(new TailSlot)
-    oldBrAsTail.cfiAttribute.cfiType := CFITypte.conditional
+    oldBrAsTail.cfiAttribute.cfiType := CFIType.conditional
     oldBrAsTail.cfiAttribute.rasAction := RASAction.none
     oldBrAsTail.offset := oldBr.offset
     oldBrAsTail.lower := oldBr.lower
     oldBrAsTail.tarStat := oldBr.tarStat
 
     val useNewBr = conditional && (!oldBr.valid || end.endOffset <= oldBr.offset)
-    val useNewTail = end.cfiAttribute.isUnconditional || (oldBr.valid && end.endOffset > oldBr.offset)
+    val useNewTail = end.cfiAttribute.hasUnconditional || (oldBr.valid && end.endOffset > oldBr.offset)
     val moveBrToTail = conditional && oldBr.valid && end.endOffset < oldBr.offset
     val result = WireDefault(meta)
 

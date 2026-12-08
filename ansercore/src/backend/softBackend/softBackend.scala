@@ -4,9 +4,8 @@ import chisel3._
 import chisel3.util._
 import ansercore.BackendToFrontendIO
 import ansercore.FrontendToBackendIO
-import ansercore.HasAnserParameters
+import ansercore.frontend.ifu.predecode.PreDecodeHelper
 import ansercore.PrivMode
-import ansercore.frontend.CFIAttribute
 import ansercore.frontend.FrontendExcept
 import ansercore.frontend.ftq.FTQPosition
 import ansercore.mmu.MMUCtr
@@ -149,7 +148,7 @@ object IdealBackendDpi {
   val satp = 11
 }
 
-class SoftBackend extends Module with HasAnserParameters {
+class SoftBackend extends Module with PreDecodeHelper {
   class SoftBackendIO extends Bundle {
     val mmuCtr = Output(new MMUCtr)
     val fromFrontend = Flipped(new FrontendToBackendIO)
@@ -208,7 +207,7 @@ class SoftBackend extends Module with HasAnserParameters {
   val accessFault = commitPacket.except === FrontendExcept.accessFault
   dpi.clock := clock
   dpi.enable := commitValid
-  dpi.pc := bytePc(pred.pc)
+  dpi.pc := bytePc(pred.cfiPC)
   dpi.inst := commitPacket.inst
   dpi.page_fault := Mux(pageFault, 1.U(8.W), 0.U(8.W))
   dpi.access_fault := Mux(accessFault, 1.U(8.W), 0.U(8.W))
@@ -216,11 +215,16 @@ class SoftBackend extends Module with HasAnserParameters {
   // The DPI call samples this edge. Its result is visible after the edge,
   // together with the commit that was valid on that edge.
   val committed = RegNext(commitValid, false.B)
-  val predictedCommit = RegNext(Mux(pred.taken, bytePc(pred.target), bytePc(pred.nextPC))) // 打拍
+  val commitIsRVC = isRVC(commitPacket.inst)
+  val fallThroughPC = pred.cfiPC + Mux(commitIsRVC, 1.U, 2.U)
+  val predictedCommit = RegNext(bytePc(Mux(pred.taken, pred.target, fallThroughPC)))
   val positionCommit = RegNext(commitFTQPosition) // 查询打拍
 
 
-  val wrongNext = committed && dpi.arch_pc =/= predictedCommit
+  val actualCFI = RegEnable(getCFIType(commitPacket.inst, commitIsRVC).attribute, commitValid)
+  val predictedTaken = RegEnable(pred.taken, commitValid)
+  val wrongDirection = !actualCFI.isNone && dpi.taken =/= predictedTaken
+  val wrongNext = committed && (dpi.arch_pc =/= predictedCommit || wrongDirection)
   // satp 改变或 FENCE.I 提交时，从实际的下一条 PC 重新取指。
   val flushNext = committed && dpi.flush
   val redirectNext = Wire(new BackendRedirect)
@@ -228,7 +232,7 @@ class SoftBackend extends Module with HasAnserParameters {
   redirectNext.taken := committed && dpi.taken
   redirectNext.target := dpi.arch_pc(vaddrWidth - 1, InstOffsetWidth)
   redirectNext.mispredict := wrongNext
-  redirectNext.cfiAttribute := 0.U.asTypeOf(new CFIAttribute)
+  redirectNext.cfiAttribute := actualCFI
 
   io.toFrontend.commit.valid := committed
   io.toFrontend.commit.bits := positionCommit

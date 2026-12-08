@@ -1,12 +1,13 @@
 package ansercore.mmu
 
 import chisel3._
-import chisel3.util._
+import ansercore.HasAnserParameters
 
 trait MMUHelpers {
-  this: HasMMUParameters =>
+  this: HasAnserParameters =>
 
-  def getVpnFromVaddr(vaddr: UInt): UInt ={
-    vaddr(vaddrWidth, PageOffsetWidth)
+  def getVPN(vAddr: UInt): UInt = {
+    require(vAddr.getWidth == vaddrWidth)
+    vAddr(vaddrWidth - 1, PageOffsetWidth)
   }
 }

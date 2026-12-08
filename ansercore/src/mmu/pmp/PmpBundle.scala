@@ -32,6 +32,11 @@ class PMPResp extends PmpBundle{
   val allowLoad = Bool()
 }
 
+// The MMU supplies the effective privilege for this requester.
+class PMPQueryIO extends PmpBundle {
+  val pAddr = Output(UInt(paddrWidth.W))
+  val resp = Input(new PMPResp)
+}
 
 object PmpCfgA extends ChiselEnum{
   val off, tor, na4 , napot = Value

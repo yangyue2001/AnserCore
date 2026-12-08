@@ -15,7 +15,7 @@ trait PreDecodeHelper extends HasIFUParameters {
 
     require(rvcOffset.getWidth == 11)
     require(rviOffset.getWidth == 20)
-    SignExt(Mux(isRvc, SignExt(rvcOffset, 20), rviOffset), pcWidth)
+    SignExt(Mux(isRvc, SignExt(rvcOffset, 20), rviOffset), PCWidth)
   }
 
   def getBrOffset(inst: UInt, isRvc: Bool): UInt = {
@@ -24,7 +24,7 @@ trait PreDecodeHelper extends HasIFUParameters {
 
     require(rvcOffset.getWidth == 8 )
     require(rviOffset.getWidth == 12)
-    SignExt(Mux(isRvc, SignExt(rvcOffset, 12), rviOffset), pcWidth)
+    SignExt(Mux(isRvc, SignExt(rvcOffset, 12), rviOffset), PCWidth)
   }
 
   def getCFIType(inst: UInt, isRvc: Bool): PreDecodeCFIAttribute = {

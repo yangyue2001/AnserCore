@@ -2,15 +2,13 @@ package ansercore.mmu
 
 import chisel3._
 import chisel3.util._
-import ansercore.FrontendToMMUIO
-import ansercore.MMUToFrontendIO
+import ansercore.FrontendMMUIO
 import ansercore.mmu.softMMU.SoftMMU
 
 class MMU extends MMUModule {
   class MMUIO extends MMUBundle {
     val mmuCtr = Input(new MMUCtr)
-    val fromFrontend = Flipped(new FrontendToMMUIO)
-    val toFrontend = new MMUToFrontendIO
+    val frontend = Flipped(new FrontendMMUIO)
   }
   val io = IO(new MMUIO)
 
@@ -18,8 +16,7 @@ class MMU extends MMUModule {
   if (useSoftMmu) {
     val softMmu = Module(new SoftMMU)
     softMmu.io.mmuCtr := io.mmuCtr
-    softMmu.io.fromFrontend := io.fromFrontend
-    io.toFrontend := softMmu.io.toFrontend
+    io.frontend <> softMmu.io.frontend
   } else {
     require(false, "hardware MMU is not implemented")
   }

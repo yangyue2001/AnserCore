@@ -2,8 +2,7 @@ package ansercore.mmu.softMMU
 
 import chisel3._
 import chisel3.util._
-import ansercore.FrontendToMMUIO
-import ansercore.MMUToFrontendIO
+import ansercore.FrontendMMUIO
 import ansercore.mmu.MMUBundle
 import ansercore.mmu.MMUCtr
 import ansercore.mmu.MMUModule
@@ -140,14 +139,12 @@ class SoftMmuDpi extends chisel3.experimental.ExtModule {
 class SoftMMU extends MMUModule {
   class SoftMMUIO extends MMUBundle {
     val mmuCtr = Input(new MMUCtr)
-    val fromFrontend = Flipped(new FrontendToMMUIO)
-    val toFrontend = new MMUToFrontendIO
+    val frontend = Flipped(new FrontendMMUIO)
   }
   val io = IO(new SoftMMUIO)
 
   val mmuCtr = io.mmuCtr
-  val itlbReq = io.fromFrontend.itlbReq
-  val toFrontend = io.toFrontend
+  val itlbReq = io.frontend.itlb.req
 
   val dpi = Module(new SoftMmuDpi)
   // Bool 也是 UInt。pad 会按原类型改宽度，Bool 不能变成 8 位。
@@ -158,7 +155,7 @@ class SoftMMU extends MMUModule {
   }
   val translate = itlbReq.valid && !reset.asBool
   // itlb 只有 VPN。页内偏移不影响 4KB 页的 PPN，超页的低位 VPN 已经在 vpn 里。
-  val va = Cat(itlbReq.bits, 0.U(PageOffsetWidth.W))
+  val va = Cat(itlbReq.bits.vpn, 0.U(PageOffsetWidth.W))
   val va64 = Cat(Fill(64 - vaddrWidth, va(vaddrWidth - 1)), va)
 
   dpi.req_valid := translate
@@ -192,16 +189,16 @@ class SoftMMU extends MMUModule {
   dpi.pmpaddr15 := 0.U(64.W)
 
   // mmu_req 回的是字节物理地址。itlb 要页号，页内偏移在低 PageOffsetWidth 位。
-  toFrontend.itlbResp.ppn := Mux(translate, dpi.paddr(ppnWidth + PageOffsetWidth - 1, PageOffsetWidth), 0.U)
-  toFrontend.itlbResp.hit := translate
-  toFrontend.itlbResp.pageFault := translate && dpi.page_fault(0)
-  toFrontend.itlbResp.accessFault := translate && dpi.access_fault(0)
-  toFrontend.pmpResp.allowFetch := true.B
-  toFrontend.pmpResp.allowLoad := true.B
-  toFrontend.pmpResp.allowStore := true.B
-  toFrontend.pmaResp.ld := true.B
-  toFrontend.pmaResp.st := true.B
-  toFrontend.pmaResp.instr := true.B
-  toFrontend.pmaResp.cacheable := true.B
-  toFrontend.pmaResp.memory := true.B
+  io.frontend.itlb.resp.ppn := Mux(translate, dpi.paddr(ppnWidth + PageOffsetWidth - 1, PageOffsetWidth), 0.U)
+  io.frontend.itlb.resp.hit := translate
+  io.frontend.itlb.resp.pageFault := translate && dpi.page_fault(0)
+  io.frontend.itlb.resp.accessFault := translate && dpi.access_fault(0)
+  io.frontend.pmp.resp.allowFetch := true.B
+  io.frontend.pmp.resp.allowLoad := true.B
+  io.frontend.pmp.resp.allowStore := true.B
+  io.frontend.pma.resp.ld := true.B
+  io.frontend.pma.resp.st := true.B
+  io.frontend.pma.resp.instr := true.B
+  io.frontend.pma.resp.cacheable := true.B
+  io.frontend.pma.resp.memory := true.B
 }

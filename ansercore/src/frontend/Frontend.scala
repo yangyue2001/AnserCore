@@ -5,8 +5,7 @@ import chisel3.util._
 
 import ansercore.BackendToFrontendIO
 import ansercore.FrontendToBackendIO
-import ansercore.FrontendToMMUIO
-import ansercore.MMUToFrontendIO
+import ansercore.FrontendMMUIO
 import ansercore.frontend.bpu.BPU
 import ansercore.frontend.bpu.BPUCtrl
 import ansercore.frontend.ftq.FTQ
@@ -16,9 +15,8 @@ import ansercore.frontend.ifu.icache.ICacheMemResp
 
 class Frontend extends FrontendModule {
   class FrontendIO extends FrontendBundle {
-    val resetVector = Input(UInt(pcWidth.W))
-    val toMMU       = Output(new FrontendToMMUIO)
-    val fromMMU     = Input(new MMUToFrontendIO)
+    val resetVector = Input(UInt(PCWidth.W))
+    val mmu         = new FrontendMMUIO
     val toBackend   = new FrontendToBackendIO
     val fromBackend = Flipped(new BackendToFrontendIO)
     val memReq      = Decoupled(new ICacheMemReq)
@@ -44,8 +42,7 @@ class Frontend extends FrontendModule {
 
   ifu.io.flush := io.fromBackend.redirect.valid
   ifu.io.fencei := io.fromBackend.fencei
-  ifu.io.fromMMU <> io.fromMMU
-  ifu.io.toMMU <> io.toMMU
+  io.mmu <> ifu.io.mmu
   ifu.io.toBackend <> io.toBackend.fromIFU
   ifu.io.memReq <> io.memReq
   ifu.io.memResp <> io.memResp

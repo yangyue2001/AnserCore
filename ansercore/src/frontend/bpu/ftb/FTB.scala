@@ -3,7 +3,7 @@ package ansercore.frontend.bpu.ftb
 import chisel3._
 import chisel3.util._
 import utils.Mux1H
-import ansercore.frontend.FrontendHelper
+import ansercore.frontend.{CFIAttribute, FrontendHelper}
 import utils.LowPriorityOH
 
 class FTB extends FTBModule with FTBHelper with FrontendHelper {
@@ -119,19 +119,27 @@ class FTB extends FTBModule with FTBHelper with FrontendHelper {
   val s2PredictTailSlot = s2PredictEntry.tailSlot
   val s2PredictTailCondTarget = getTarget(s2PredictPC, s2PredictTailSlot.tarStat, s2PredictTailSlot.lower(11, 0))
   val s2PredictTailJumpTarget = getTarget(s2PredictPC, s2PredictTailSlot.tarStat, s2PredictTailSlot.lower)
+  val s2SequentialEndOffset = sequentialEndOffset(s2PredictPC)
+  val s2BranchSlotAlias = s2PredictBrSlot.valid && s2PredictBrSlot.offset > s2SequentialEndOffset
+  val s2TailSlotAlias = s2PredictTailSlot.valid && s2PredictTailSlot.offset > s2SequentialEndOffset
+  val s2FTBAlias = s2BranchSlotAlias || s2TailSlotAlias
+
   val s2PredictResult = Wire(new FTBPrediction)
-  s2PredictResult.branchValid := s2PredictBrSlot.valid
+  s2PredictResult.branchValid := s2PredictBrSlot.valid && !s2FTBAlias
   s2PredictResult.branchOffset := s2PredictBrSlot.offset
   s2PredictResult.branchTarget := getTarget(s2PredictPC, s2PredictBrSlot.tarStat, s2PredictBrSlot.lower)
-  s2PredictResult.tailCFIAttribute := s2PredictTailSlot.cfiAttribute
+  s2PredictResult.tailCFIAttribute := Mux(s2FTBAlias, CFIAttribute.none, s2PredictTailSlot.cfiAttribute)
   s2PredictResult.tailOffset := s2PredictTailSlot.offset
   s2PredictResult.tailTarget := Mux(s2PredictTailSlot.cfiAttribute.isConditional, s2PredictTailCondTarget, s2PredictTailJumpTarget)
-  s2PredictResult.fallThroughOffset := Mux(s2PredictTailSlot.cfiAttribute.isNone, sequentialEndOffset(s2PredictPC), s2PredictTailSlot.offset)
+  s2PredictResult.fallThroughOffset := Mux(s2FTBAlias || !s2PredictTailSlot.valid, s2SequentialEndOffset, s2PredictTailSlot.offset)
 
   //output
   io.s0PredictReq.ready := s0PredictReady
+  io.s2PredictResult := s2PredictResult
   io.s2PredictMeta.brSlot := s2PredictBrSlot
+  io.s2PredictMeta.brSlot.valid := s2PredictResult.branchValid
   io.s2PredictMeta.tailSlot := s2PredictTailSlot
+  io.s2PredictMeta.tailSlot.cfiAttribute := s2PredictResult.tailCFIAttribute
   io.ftbTrain.ready := s0TrainReady
   io.resetDown := storage.io.resetDown
 }

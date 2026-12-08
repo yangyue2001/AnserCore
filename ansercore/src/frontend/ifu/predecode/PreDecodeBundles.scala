@@ -2,18 +2,19 @@ package ansercore.frontend.ifu.predecode
 
 import chisel3._
 import chisel3.util._
+import utils.Mux1H
 
 import ansercore.frontend.ifu.IFUBundle
-import ansercore.frontend.CFIAttribute
-import ansercore.frontend.FetchBlock
+import ansercore.frontend.{FetchBlock, CFIAttribute, CFIType, FetchBlockEnd, RASAction}
+import ansercore.frontend.bpu.ftb.FTBSlots
+import ansercore.frontend.bpu.ftb.TailSlot
 
 class PredecodeInfo extends IFUBundle{
   val redirectValid = Bool()
-  val endOffset = UInt(FetchBlockOffsetWidth.W)
-  val target = UInt(pcWidth.W)
-  val taken = Bool()
-  val cfiAttribute = new CFIAttribute
+  val end = new FetchBlockEnd
   val isRVC = Vec(FetchBlockNumSlots, Bool())
+  val ftbAlias = Bool()
+  val decodeDirectTail = Valid(new TailSlot)
 }
 
 class PreDecodeCFIAttribute extends IFUBundle{
@@ -22,13 +23,22 @@ class PreDecodeCFIAttribute extends IFUBundle{
   val jalr = Bool()
   val call = Bool()
   val ret = Bool()
+
+  def attribute: CFIAttribute = {
+    val attr = Wire(new CFIAttribute)
+    attr.cfiType := Mux1H(Seq(
+      branch -> CFIType.conditional,
+      jal    -> CFIType.direct,
+      jalr   -> CFIType.indirect,
+    ))
+    attr.rasAction := MuxCase(RASAction.none, Seq(
+      (call && ret) -> RASAction.pushAndPop, call -> RASAction.push, ret -> RASAction.pop))
+    attr
+  }
 }
 
 class PreDecodeReq extends IFUBundle{
   val inst = Vec(FetchBlockNumSlots, UInt(16.W))
-  val predTaken = Bool()
-  val predEndOffset = UInt(FetchBlockOffsetWidth.W)
-  val startPC = UInt(pcWidth.W)
-  val rasTopAddr = UInt(pcWidth.W)
-  val predTarget = UInt(pcWidth.W)
+  val fetchBlock = new FetchBlock
+  val ftbSlots = new FTBSlots
 }

@@ -17,6 +17,7 @@ class ICacheMissUnit extends ICacheModule {
 
   val mshrs = RegInit(VecInit.fill(NumMshrs)(0.U.asTypeOf(new MshrEntry)))
   val buffer = RegInit(0.U.asTypeOf(new MissDataBuffer))
+  val refillFire = io.refill.req.fire
 
   //-----------------------allocate and probe-------------------------//
   val freeEntries = VecInit(mshrs.map(_.isIDLE)).asUInt
@@ -28,10 +29,15 @@ class ICacheMissUnit extends ICacheModule {
   for ((entry, idx) <- mshrs.zipWithIndex) {
     val pending = entry.isPending
     lookupHits(idx) := pending && entry.setIdx === io.lookupProbe.setIdx && entry.tag === io.lookupProbe.tag
-    fetchHits(idx) := pending && entry.setIdx === io.fetchProbe.setIdx && (entry.refillWay & io.fetchProbe.wayOH).orR
+    val refillWritesNow = entry.state === MSHRState.refill && refillFire && buffer.idx === idx.U
+    fetchHits(idx) := pending && !refillWritesNow && entry.setIdx === io.fetchProbe.setIdx &&
+      (entry.refillWay & io.fetchProbe.wayOH).orR
   }
   io.lookupProbe.pendingLineWayOH := Mux1H(lookupHits.toSeq, mshrs.map(_.refillWay))
-  io.fetchProbe.refillPending := fetchHits.asUInt.orR
+  // The queue can forward a newly allocated way before its MSHR is registered.
+  val allocatingProbedWay = io.alloc.fire && io.alloc.bits.setIdx === io.fetchProbe.setIdx &&
+    (io.alloc.bits.wayOH & io.fetchProbe.wayOH).orR
+  io.fetchProbe.refillPending := fetchHits.asUInt.orR || allocatingProbedWay
 
   //-----------------------memory request-----------------------------//
   val issueEntries = VecInit(mshrs.map(_.isIssue)).asUInt
@@ -41,7 +47,7 @@ class ICacheMissUnit extends ICacheModule {
 
   io.mem.req.valid := issueValid
   io.mem.req.bits.id := issueIdx
-  io.mem.req.bits.addr := Cat(issueEntry.tag, issueEntry.setIdx(PageSetIdxWidth - 1, 0), 0.U(ICacheToL2BeatWidth.W))
+  io.mem.req.bits.addr := issueEntry.firstBeatAddr
 
   //-----------------------memory response and refill-----------------//
   val resp = io.mem.resp.bits
@@ -50,7 +56,7 @@ class ICacheMissUnit extends ICacheModule {
   // The memory port returns the beats of a line together, starting at beat zero.
   io.mem.resp.ready := discardResp || (!buffer.refill && (buffer.beats === 0.U || resp.id === buffer.idx))
   val lastBeatFire = io.mem.resp.fire && resp.last
-  when(io.flush || io.refill.req.fire) {
+  when(io.flush || refillFire) {
     buffer.refill := false.B
     buffer.beats := 0.U
   }.elsewhen(io.mem.resp.fire && !discardResp) {
@@ -93,7 +99,7 @@ class ICacheMissUnit extends ICacheModule {
           when(receivedLast) { entry.state := MSHRState.refill }
         }
         is(MSHRState.refill) {
-          when(io.refill.done.valid && io.refill.done.bits === idx.U) { entry.state := MSHRState.idle }
+          when(refillFire && buffer.idx === idx.U) { entry.state := MSHRState.idle }
         }
         is(MSHRState.discard) {
           when(receivedLast) { entry.state := MSHRState.idle }

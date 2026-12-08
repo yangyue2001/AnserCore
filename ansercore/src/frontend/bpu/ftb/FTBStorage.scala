@@ -50,6 +50,7 @@ class FTBStorage extends FTBModule with FTBHelper {
       val s2TrainWriteWay = if (NumWays == 1) s2TrainWriteBank else s2TrainWriteBank && s2TrainWriteReq.wayOH.get(wayIdx)
       entry.io.en := s2TrainWriteWay || s0TrainReadBank || s0PredictReadBank
       entry.io.wen := s2TrainWriteWay
+      entry.io.updateHeldOnWrite.get := false.B
       entry.io.addr := setIdx
       entry.io.wdata := s2TrainWriteReq.entry
     }

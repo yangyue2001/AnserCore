@@ -59,7 +59,7 @@ class RAS extends RASModule with HasCircularQueuePtrHelper {
   }
   when(specMovesTopEn || recoveryValid){
     val recoverySQTOS = recoveryCheckpoint.sqTOS
-    val recoverySQNOS = recoveryCheckpoint.sqNOS
+    val recoverySQNOS = sqEntries(recoverySQTOS.value).nos
     val nextRecoverySQTOS = Mux(
       recoveryOperation.movesTop,
       Mux(recoveryOperation.hasPush, recoverySQTail, recoverySQNOS),
@@ -129,7 +129,6 @@ class RAS extends RASModule with HasCircularQueuePtrHelper {
   checkpoint.rsTOSR := rsTOSR
   checkpoint.sqTOS := sqTOS
   checkpoint.sqTail := sqTail
-  checkpoint.sqNOS := sqEntries(sqTOS.value).nos
 
   io.prediction.valid := rasValid
   io.prediction.bits := rasReturnAddr

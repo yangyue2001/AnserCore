@@ -23,7 +23,6 @@ class SQEntry extends RASBundle{
 class RASCheckpoint extends RASBundle{
   val sqTail = new SQPtr
   val sqTOS = new SQPtr
-  val sqNOS = new SQPtr
   val rsTOSR = new RSPtr
 }
 

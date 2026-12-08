@@ -6,9 +6,9 @@ import utils.Mux1H
 import ansercore.frontend.ifu.IFUBundle
 import ansercore.frontend.ifu.IFUModule
 import ansercore.frontend.FrontendHelper
-import ansercore.frontend.CFITypte
-import ansercore.frontend.RASAction
-import utils.LowPriorityOH
+import ansercore.frontend.CFIAttribute
+import ansercore.frontend.bpu.ftb.TargetStatus
+import utils.{LowMask, LowPriorityOH}
 
 class PreDecode extends IFUModule with PreDecodeHelper with FrontendHelper {
   class PreDecodeIO extends IFUBundle {
@@ -21,8 +21,9 @@ class PreDecode extends IFUModule with PreDecodeHelper with FrontendHelper {
   val io = IO(new PreDecodeIO)
 
   //-------------------------alias-----------------------------//
-  val instReq = io.req
-  val inst    = instReq.inst
+  val inst = io.req.inst
+  val startPC = io.req.fetchBlock.startPC
+  val predictedEnd = io.req.fetchBlock.end
   val fire    = io.fire
   val flush   = io.flush
 
@@ -59,88 +60,96 @@ class PreDecode extends IFUModule with PreDecodeHelper with FrontendHelper {
     mayBeRvc(i) := isRVC(inst(i))
   }
 
-  val cfiAttribute = rawInst.zip(isRvc).map { case (raw, rvc) =>
+  val cfiAttribute = VecInit(rawInst.zip(isRvc).map { case (raw, rvc) =>
     getCFIType(raw, rvc)
+  })
+
+  val fallThroughOffset = sequentialEndOffset(startPC)
+  val fallThroughEndOH = UIntToOH(fallThroughOffset, FetchBlockNumSlots)
+  val validInstEnds = LowMask(fallThroughEndOH, includeSelf = true) & instEnd.asUInt
+  val branchEnds = validInstEnds & VecInit(cfiAttribute.map(_.branch)).asUInt
+  val jumpEnds = validInstEnds & VecInit(cfiAttribute.map(cfi => cfi.jal || cfi.jalr)).asUInt
+  val decodedEndOffset = Mux(
+    jumpEnds.orR,
+    OHToUInt(LowPriorityOH(jumpEnds)),
+    fallThroughOffset,
+  )
+
+
+  // Add the branch or JAL displacement to the instruction's first-halfword PC.
+  def computeTarget(endOffset: UInt, isJal: Bool): UInt = {
+    val raw = rawInst(endOffset)
+    val rvc = isRvc(endOffset)
+    val endPC = startPC + endOffset
+    val instPC = Mux(rvc, endPC, endPC - 1.U)
+    val displacement = Mux(isJal, getJalOffset(raw, rvc), getBrOffset(raw, rvc))
+    instPC + displacement
   }
 
-  //-----------------------check---------------------------------------//
-  // not-taken 可以停在 32 位指令的低半字，下一块再拼完。
-  // taken 必须停在一条完整的控制流指令上，否则终点无效，继续看到本页末尾。
-  // 旁路取指会把终点填成整块。跨页时这个终点不在本页窗口内，同样无效。
-  val (crossPage, pageEndOffset) = getPageEndSlot(instReq.startPC)
-  val predEndOffsetOH            = UIntToOH(instReq.predEndOffset, FetchBlockNumSlots)
-  val predEndIsInst              = Mux1H(predEndOffsetOH, instEnd)
-  val predEndCfi                 = Mux1H(predEndOffsetOH, cfiAttribute)
-  val predEndIsCfi               = predEndCfi.branch || predEndCfi.jal || predEndCfi.jalr
-  // 取指旁路先按整块终点送来。跨页时 ICache 只回本页半字，页外是 0。
-  // 0 的低两位不是 11，会被当成压缩指令。终点超出本页窗口就无效。
-  val windowEnd                  = Mux(crossPage, pageEndOffset, (FetchBlockNumSlots - 1).U)
-  val predEndInWindow            = instReq.predEndOffset <= windowEnd
-  val validPredEnd               = predEndInWindow && (!instReq.predTaken || (predEndIsInst && predEndIsCfi))
+  val brSlot = io.req.ftbSlots.brSlot
+  val decodedBrSlotTarget = computeTarget(brSlot.offset, isJal = false.B)
+  val brTargetMatches = brSlot.lower === decodedBrSlotTarget(11, 0) &&
+    brSlot.tarStat === TargetStatus.fromTarget(startPC, decodedBrSlotTarget, 12)
+  val brSlotMismatch = brSlot.valid && (brSlot.offset > decodedEndOffset ||
+    !branchEnds(brSlot.offset) || !brTargetMatches)
 
-  val uncondTaken = VecInit(cfiAttribute.zip(instEnd).map { case (cfi, end) =>
-    end && (cfi.jal || cfi.jalr)
-  })
+  val tailSlot = io.req.ftbSlots.tailSlot
+  val tailCfi = cfiAttribute(tailSlot.offset)
+  val tailTarget = computeTarget(tailSlot.offset, isJal = tailCfi.jal)
+  val tailBranchTargetMatches = tailSlot.lower(11, 0) === tailTarget(11, 0) &&
+    tailSlot.tarStat === TargetStatus.fromTarget(startPC, tailTarget, 12)
+  val tailJumpTargetMatches = tailSlot.lower === tailTarget(19, 0) &&
+    tailSlot.tarStat === TargetStatus.fromTarget(startPC, tailTarget, 20)
+  // Indirect targets depend on rs1. Only their location and CFI attributes can be checked here.
+  val tailSlotMismatch = tailSlot.valid && (tailSlot.offset > decodedEndOffset ||
+    !instEnd(tailSlot.offset) || tailSlot.cfiAttribute.asUInt =/= tailCfi.attribute.asUInt ||
+    (tailCfi.branch && !tailBranchTargetMatches) || (tailCfi.jal && !tailJumpTargetMatches))
 
-  val fallThroughOffset = windowEnd
-  val maxOffset         = Mux(validPredEnd, instReq.predEndOffset, fallThroughOffset)
-  val inRange           = VecInit(uncondTaken.zipWithIndex.map { case (taken, idx) =>
-    taken && idx.U(FetchBlockOffsetWidth.W) <= maxOffset
-  })
-  val hasUncond         = inRange.asUInt.orR
-  val uncondOffset      = OHToUInt(LowPriorityOH(inRange.asUInt))
-  val finalOffset       = Mux(hasUncond, uncondOffset, maxOffset)
-  val finalOffsetOH     = UIntToOH(finalOffset, FetchBlockNumSlots)
-  val finalIsInst       = Mux1H(finalOffsetOH, instEnd)
-  val finalIsRvc        = Mux1H(finalOffsetOH, isRvc)
-  val finalInst         = Mux1H(finalOffsetOH, rawInst)
-  val finalCfi          = Mux1H(finalOffsetOH, cfiAttribute)
-  val finalTaken        = hasUncond || (validPredEnd && instReq.predTaken)
+  val ftbAlias = brSlotMismatch || tailSlotMismatch
 
-  val finalPC      = (instReq.startPC + finalOffset)(pcWidth - 1, 0)
-  val finalStartPC = Mux(finalIsRvc, finalPC, (finalPC - 1.U)(pcWidth - 1, 0))
-  val jalTarget    = (finalStartPC + getJalOffset(finalInst, finalIsRvc))(pcWidth - 1, 0)
-  val brTarget     = (finalStartPC + getBrOffset(finalInst, finalIsRvc))(pcWidth - 1, 0)
-  // 预测命中的 jalr 直接沿用预测目标。更早发现的 jalr 没有自己的 RAS 顶，只能借用 req.rasTopAddr。
-  val predictedJalr = validPredEnd && instReq.predTaken && finalCfi.jalr && finalOffset === instReq.predEndOffset
-  val jalrTarget    = Mux(predictedJalr, instReq.predTarget, instReq.rasTopAddr)
-  val takenTarget   = Mux(finalCfi.jal, jalTarget, Mux(finalCfi.branch, brTarget, jalrTarget))
-  val sequentialTarget = (instReq.startPC + finalOffset + 1.U)(pcWidth - 1, 0)
+  when(fire && !flush && brSlot.valid && tailSlot.valid) {
+    assert(brSlot.offset < tailSlot.offset, "FTB branch slot must precede tail slot")
+  }
 
-  val offsetMismatch = finalOffset =/= instReq.predEndOffset
-  val takenMismatch  = finalTaken =/= instReq.predTaken
-  val checkTarget    = finalTaken && finalOffset === instReq.predEndOffset && (finalCfi.jal || finalCfi.branch)
-  val targetMismatch = checkTarget && Mux(finalCfi.branch, brTarget, jalTarget) =/= instReq.predTarget
-  val redirectValid  = !validPredEnd || offsetMismatch || takenMismatch || targetMismatch
+  val predictedSlotIsBranch = branchEnds(predictedEnd.endOffset)
+  val useEarlierPrediction = predictedEnd.endOffset < decodedEndOffset &&
+    Mux(predictedEnd.taken, predictedSlotIsBranch, !ftbAlias)
 
-  val predecode = Wire(new PredecodeInfo)
-  predecode.redirectValid := redirectValid
-  predecode.endOffset     := finalOffset
-  predecode.target        := takenTarget
-  predecode.taken         := finalTaken
-  predecode.cfiAttribute.cfiType := Mux(
-    !finalIsInst,
-    CFITypte.none,
-    Mux(
-      finalCfi.branch,
-      CFITypte.conditional,
-      Mux(finalCfi.jal, CFITypte.direct, Mux(finalCfi.jalr, CFITypte.indirect, CFITypte.none)),
-    ),
-  )
-  predecode.cfiAttribute.rasAction := Mux(
-    !finalIsInst,
-    RASAction.none,
-    Mux(
-      finalCfi.call && finalCfi.ret,
-      RASAction.pushAndPop,
-      Mux(finalCfi.call, RASAction.push, Mux(finalCfi.ret, RASAction.pop, RASAction.none)),
-    ),
-  )
-  predecode.isRVC := VecInit(isRvc.zip(instEnd).map { case (rvc, end) =>
-    rvc && end
-  })
-  io.predecodeInfo := predecode
-  io.instEnd       := instEnd
+  val finalOffset = Mux(useEarlierPrediction, predictedEnd.endOffset, decodedEndOffset)
+  val finalOffsetOH = UIntToOH(finalOffset, FetchBlockNumSlots)
+  val finalIsInst = Mux1H(finalOffsetOH, instEnd)
+  val finalCfi = Mux1H(finalOffsetOH, cfiAttribute)
+  val finalAttribute = Mux(finalIsInst, finalCfi.attribute, 0.U.asTypeOf(new CFIAttribute))
+
+  val predictedBranchTaken = predictedEnd.taken && predictedSlotIsBranch && predictedEnd.endOffset === finalOffset
+
+  val finalTaken = jumpEnds(finalOffset) || predictedBranchTaken
+
+  val branchOrJalTarget = computeTarget(finalOffset, isJal = finalCfi.jal)
+  // 新发现的间接目标由后续查询补全，此处的 0 仅用作占位。
+  val indirectTarget = predictedEnd.target
+  val takenTarget = Mux(finalCfi.jalr, indirectTarget, branchOrJalTarget)
+
+  val endOffsetMismatch = predictedEnd.endOffset =/= finalOffset
+  val takenMismatch = predictedEnd.taken =/= finalTaken
+  val targetMismatch = finalTaken && (predictedEnd.target =/= takenTarget)
+  val needsIndirectTarge = finalAttribute.isIndirect && !predictedEnd.cfiAttribute.isIndirect
+  val rasActionMismatch =
+    predictedEnd.cfiAttribute.rasAction =/= finalAttribute.rasAction
+
+  io.predecodeInfo.end.endOffset := finalOffset
+  io.predecodeInfo.end.taken := finalTaken
+  io.predecodeInfo.end.cfiAttribute := finalAttribute
+  io.predecodeInfo.end.target := takenTarget
+  io.predecodeInfo.redirectValid := endOffsetMismatch || takenMismatch || targetMismatch || needsIndirectTarge || rasActionMismatch
+  io.predecodeInfo.ftbAlias := ftbAlias
+  io.predecodeInfo.decodeDirectTail.valid := finalIsInst && (finalCfi.jal || finalCfi.jalr)
+  io.predecodeInfo.decodeDirectTail.bits.offset := finalOffset
+  io.predecodeInfo.decodeDirectTail.bits.cfiAttribute := finalAttribute
+  io.predecodeInfo.decodeDirectTail.bits.lower := branchOrJalTarget(19, 0)
+  io.predecodeInfo.decodeDirectTail.bits.tarStat := TargetStatus.fromTarget(startPC, branchOrJalTarget, 20)
+  io.predecodeInfo.isRVC := VecInit(isRvc.zip(instEnd).map { case (rvc, end) => rvc && end })
+  io.instEnd := instEnd
 
   when(flush) {
     lastIsHalfRviReg := false.B

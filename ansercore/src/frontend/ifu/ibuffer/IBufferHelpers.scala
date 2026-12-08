@@ -1,24 +1,17 @@
 package ansercore.frontend.ifu.ibuffer
 
 import chisel3._
-import chisel3.util._
+import utils.{Mux1H, Rota}
 
 trait IBufferHelper extends HasIBufferParameters {
 
-  def linearOf(bankOH: UInt, rowOH: UInt, numBanks: Int): UInt = {
-    val linear = OHToUInt(rowOH) * numBanks.U + OHToUInt(bankOH)
-    linear(log2Ceil(IBufferSize) - 1, 0)
+  def readWindow[T <: Data](entries: Vec[T], bankOH: UInt, rowOH: UInt): Vec[T] = {
+    val rows = VecInit(entries.grouped(NumReadBanks).map(row => VecInit(row)).toSeq)
+    val currentRow = Mux1H(rowOH, rows)
+    val nextRow = Mux1H(rowOH, Rota(rows, 1, Rota.Left))
+    VecInit((0 until NumReadBanks).map { pos =>
+      Mux1H(bankOH, currentRow.toSeq.drop(pos) ++ nextRow.toSeq.take(pos))
+    })
   }
 
-  def wrapOffset(base: UInt, offset: UInt): UInt = {
-    val sum = base +& offset
-    val wrapped = Mux(sum >= IBufferSize.U, sum - IBufferSize.U, sum)
-    wrapped(log2Ceil(IBufferSize) - 1, 0)
-  }
-
-  def oneHotBankRow(linear: UInt, numBanks: Int, numRows: Int): (UInt, UInt) = {
-    val bank = linear % numBanks.U
-    val row = linear / numBanks.U
-    (UIntToOH(bank, numBanks), UIntToOH(row, numRows))
-  }
 }

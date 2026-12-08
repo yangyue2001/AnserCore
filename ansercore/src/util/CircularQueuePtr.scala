@@ -123,6 +123,38 @@ class QueuePtr[T <: QueuePtr[T]](val entries: Int) extends Bundle {
 }
 
 
+class OneHotQueuePtr(val entries: Int, val withFlag: Boolean = false) extends Bundle {
+  require(entries > 0)
+
+  val valueOH = UInt(entries.W)
+  val flag = Option.when(withFlag)(Bool())
+
+  /** Advance by 0 .. entries slots. A full turn preserves valueOH and produces a carry. */
+  def advanceWithWrap(step: UInt): (OneHotQueuePtr, Bool) = {
+    val stepWidth = log2Ceil(entries + 1)
+    assert(step <= entries.U, "one-hot pointer step exceeds one turn")
+    val shift = step.pad(stepWidth)(stepWidth - 1, 0)
+    val shifted = (valueOH << shift).pad(2 * entries)
+    val overflowOH = shifted(2 * entries - 1, entries)
+    val wrapped = overflowOH.orR
+    val next = Wire(new OneHotQueuePtr(entries, withFlag))
+    next.valueOH := shifted(entries - 1, 0) | overflowOH
+    next.flag.foreach(_ := flag.get ^ wrapped)
+    (next, wrapped)
+  }
+
+  def +(step: UInt): OneHotQueuePtr = advanceWithWrap(step)._1
+}
+
+object OneHotQueuePtr {
+  def zero(entries: Int, withFlag: Boolean = false): OneHotQueuePtr = {
+    val ptr = Wire(new OneHotQueuePtr(entries, withFlag))
+    ptr.valueOH := 1.U
+    ptr.flag.foreach(_ := false.B)
+    ptr
+  }
+}
+
 trait HasCircularQueuePtrHelper {
 
   def isEmpty[T <: CircularQueuePtr[T]](enq_ptr: T, deq_ptr: T): Bool = {

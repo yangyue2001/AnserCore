@@ -4,7 +4,7 @@ import chisel3.util._
 
 import ansercore.frontend.ifu.ibuffer.IBufferParameters
 import ansercore.frontend.ifu.icache.ICacheParameters
-import ansercore.frontend.HasFrontendParameters
+import ansercore.frontend.ftq.HasFTQParameters
 import ansercore.frontend.ifu.wayLookupQueue.WayLookupQueueParameters
 
 case class IFUParameters(
@@ -14,7 +14,7 @@ case class IFUParameters(
 ) {
 }
 
-trait HasIFUParameters extends HasFrontendParameters {
+trait HasIFUParameters extends HasFTQParameters {
   def ifuParameters: IFUParameters = frontendParameters.ifuParameters
 
   def InstBitsWidth = FrontendBlockBytes * 8

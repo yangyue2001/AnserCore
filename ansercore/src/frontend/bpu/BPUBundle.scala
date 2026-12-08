@@ -4,15 +4,15 @@ package ansercore.frontend.bpu
 import chisel3._
 import chisel3.util._
 
-import ansercore.frontend.bpu.ras.RASMeta
 import ansercore.frontend.bpu.tage.TAGEMeta
-import ansercore.frontend.bpu.ftb.FTBMeta
-import ansercore.frontend.bpu.phr.PHRMeta
+import ansercore.frontend.bpu.ftb.FTBSlots
 import ansercore.frontend.bpu.ittage.ITTAGEMeta
-import ansercore.frontend.ftq.FTQPtr
-import ansercore.frontend.ftq.FTQFetchBlcokEntry
+import ansercore.frontend.ftq.{FTQPtr, HasFTQParameters}
+import ansercore.frontend.FetchBlockEnd
 import ansercore.frontend.CFIAttribute
 import ansercore.frontend.FetchBlock
+import ansercore.frontend.bpu.ras.RASCheckpoint
+import ansercore.frontend.bpu.phr.PHRCheckpoint
 
 
 /* *** public *** */
@@ -28,53 +28,48 @@ class BPUCtrl extends BPUBundle {
 }
 
 class BPUMeta extends BPUBundle {
-  val ftb = new FTBMeta
+  val ftb = new FTBSlots
   val tage = Vec(NumBr, new TAGEMeta)
   val ittage = new ITTAGEMeta
-  val phr = new PHRMeta
-  val ras = new RASMeta
+  val phr = new PHRCheckpoint
+  val ras = new RASCheckpoint
 }
 
 
-class BPUS3Result extends BPUBundle{
+class PredictionUpdate extends BPUBundle with HasFTQParameters {
+  val ftqPtr = new FTQPtr
+  val end = new FetchBlockEnd
   val meta = new BPUMeta
-  val prediction = new BPUPrediction
-  val s3FTQPtr = new FTQPtr
-  val s3Override = Bool()
+  val overridesPrevious = Bool()
 }
 
-// BPU -> FTQ
-class BPUPrediction extends BPUBundle {
-  val target  = UInt(pcWidth.W)
-  val endOffset = UInt(FetchBlockOffsetWidth.W)
-  val endCFIAttribute = new CFIAttribute
-  val taken = Bool()
-}
-
-class BPURedirectMeta extends BPUBundle {
-  val phr = new PHRMeta
-  val ras = new RASMeta
+class BPURedirectCheckpoint extends BPUBundle {
+  val phr = new PHRCheckpoint
+  val ras = new RASCheckpoint
 }
 
 class BPUTrainMeta extends BPUBundle {
-  val ftb    = new FTBMeta
+  val ftb    = new FTBSlots
   val tage   = Vec(NumBr,new TAGEMeta)
   val ittage = new ITTAGEMeta
-  val phr    = new PHRMeta
+  val phr    = new PHRCheckpoint
 }
 
 class BPURedirect extends BPUBundle {
-  val startPC     = UInt(pcWidth.W)
-  val endOffset = UInt(FetchBlockOffsetWidth.W)
-  val target    = UInt(pcWidth.W)
-  val taken     = Bool()
-  val cfiAttribute = new CFIAttribute
-  val meta      = new BPURedirectMeta
+  val fetchBlock      = new FetchBlock
+  val checkpoint      = new BPURedirectCheckpoint
+  val action          = BPURedirectAction()
+  val restartPC       = UInt(PCWidth.W)
+}
+
+object BPURedirectAction extends ChiselEnum {
+  val usePC, useRAS, waitForResume = Value
 }
 
 
 // Backend & FTQ -> BPU
 class BPUTrain extends BPUBundle {
-  val fetchBlockInfo = new FTQFetchBlcokEntry
+  val fetchBlock = new FetchBlock
+  val mispredict = Bool()
   val meta = new BPUTrainMeta
 }

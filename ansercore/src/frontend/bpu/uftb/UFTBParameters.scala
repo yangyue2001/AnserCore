@@ -6,7 +6,7 @@ import ansercore.frontend.bpu.HasBPUParameters
 
 case class UFTBParameters(
   numWays: Int = 32,
-  tagWidth: Int = 16,
+  TagWidth: Int = 16,
   ctrWidth: Int = 2,
 ) {
 }
@@ -15,6 +15,6 @@ trait HasUFTBParameters extends HasBPUParameters{
   def uftbParameters= bpuParameters.uftbParameters
 
   def NumWays = uftbParameters.numWays
-  def TagWidth = uftbParameters.tagWidth
+  def TagWidth = uftbParameters.TagWidth
   def CtrWidth = uftbParameters.ctrWidth
 }

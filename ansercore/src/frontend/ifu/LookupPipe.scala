@@ -29,12 +29,12 @@ class LookupPipe extends IFUModule with HasICacheParameters with ICacheHelper wi
 
   //----------------------- S0: read the tag set -----------------------//
   val s0Valid = io.lookup.valid
-  val s0CanGo = io.cache.tagRead.req.ready
+  val s0CanGo = io.cache.s0TagRead.ready
   val s0ValidOut = s0Valid && s0CanGo
   val s0PC = io.lookup.bits.lookupPC
   val s0Vaddr = getVaddr(s0PC)
-  io.cache.tagRead.req.valid := io.lookup.valid && s1Ready
-  io.cache.tagRead.req.bits := getSetIndex(s0Vaddr)
+  io.cache.s0TagRead.valid := io.lookup.valid && s1Ready
+  io.cache.s0TagRead.bits := getSetIndex(s0Vaddr)
   io.lookup.ready := s1Ready && s0CanGo
   val s0Fire = io.lookup.fire
 
@@ -47,10 +47,10 @@ class LookupPipe extends IFUModule with HasICacheParameters with ICacheHelper wi
   val s1ValidOut = s1Valid && !s1Flushed
   val s1Fire = s1ValidOut && s2Ready
   s1Ready := !s1Valid || s1Flushed || s2Ready
-  io.cache.tagRead.s1SetIdx := getSetIndex(s1Vaddr)
+  io.cache.s1SetIdx := getSetIndex(s1Vaddr)
   io.mmu.itlb.req.valid := s1Fire
   io.mmu.itlb.req.bits.vpn := getVPN(s1Vaddr)
-  io.cache.tagRead.s1Fire := s1Fire
+  io.cache.s1Fire := s1Fire
 
   //----------------------- S2: check access and resolve the way -------//
   val s2Valid = RegEnable(s1Fire, false.B, s2Ready)
@@ -63,13 +63,13 @@ class LookupPipe extends IFUModule with HasICacheParameters with ICacheHelper wi
   val s2Tag = getTag(s2Paddr)
   val s2Flushed = io.flush
 
-  io.cache.tagRead.s2SetIdx := s2SetIdx
+  io.cache.s2SetIdx := s2SetIdx
   io.mmu.pmp.pAddr := s2Paddr
   io.mmu.pma.pAddr := s2Paddr
   val s2AccessFault = s2Tlb.accessFault || !io.mmu.pmp.resp.allowFetch || !io.mmu.pma.resp.allowFetch
   val s2UsesCache = !s2Tlb.pageFault && !s2AccessFault && io.mmu.pma.resp.cacheable && io.mmu.pma.resp.memory
 
-  val s2CacheHitWayOH = VecInit(io.cache.tagRead.s2Tags.map(entry => entry.valid && entry.tag === s2Tag)).asUInt
+  val s2CacheHitWayOH = VecInit(io.cache.s2Tags.map(entry => entry.valid && entry.tag === s2Tag)).asUInt
   val s2CacheHit = s2CacheHitWayOH.orR
   io.cache.mshrProbe.setIdx := s2SetIdx
   io.cache.mshrProbe.tag := s2Tag
@@ -100,6 +100,6 @@ class LookupPipe extends IFUModule with HasICacheParameters with ICacheHelper wi
 
   val s2Fire = io.wayLookup.fire
   s2Ready := !s2Valid || s2Flushed || s2Fire
-  io.cache.s2Hit.valid := s2Fire && s2UsesCache && (s2CacheHit || s2MshrHit)
+  io.cache.s2Hit.valid := s2Fire && s2UsesCache && s2CacheHit
   io.cache.s2Hit.bits := s2CacheHitWayOH
 }

@@ -31,10 +31,9 @@ class AnserCore(
   val mmu      = Module(new MMU)
   val bridge   = Module(new ICacheToAXI(params))
 
-  frontend.io.resetVector := (resetByte >>> 1).U(pcWidth.W)
+  frontend.io.resetVector := (resetByte >>> 1).U(PCWidth.W)
   mmu.io.mmuCtr           := backend.io.mmuCtr
-  mmu.io.fromFrontend     := frontend.io.toMMU
-  frontend.io.fromMMU     := mmu.io.toFrontend
+  mmu.io.frontend <> frontend.io.mmu
   backend.io.fromFrontend <> frontend.io.toBackend
   frontend.io.fromBackend <> backend.io.toFrontend
   bridge.io.memReq <> frontend.io.memReq
