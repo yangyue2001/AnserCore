@@ -48,7 +48,7 @@ class IFU extends IFUModule {
   io.toFTQ <> fetchPipe.io.toFTQ
   ibuffer.io.enq <> fetchPipe.io.toIBuffer
 
-  icache.io.flush := io.flush
+  icache.io.flush := io.flush || predecodeRedirect
   icache.io.fencei := io.fencei
   io.l2 <> icache.io.l2
 

@@ -137,19 +137,26 @@ class PreDecode extends IFUModule with PreDecodeHelper with FrontendHelper {
   val rasActionMismatch =
     predictedEnd.cfiAttribute.rasAction =/= finalAttribute.rasAction
 
-  io.predecodeInfo.end.endOffset := finalOffset
-  io.predecodeInfo.end.taken := finalTaken
-  io.predecodeInfo.end.cfiAttribute := finalAttribute
-  io.predecodeInfo.end.target := takenTarget
-  io.predecodeInfo.redirectValid := endOffsetMismatch || takenMismatch || targetMismatch || needsIndirectTarge || rasActionMismatch
-  io.predecodeInfo.ftbAlias := ftbAlias
-  io.predecodeInfo.decodeDirectTail.valid := finalIsInst && (finalCfi.jal || finalCfi.jalr)
-  io.predecodeInfo.decodeDirectTail.bits.offset := finalOffset
-  io.predecodeInfo.decodeDirectTail.bits.cfiAttribute := finalAttribute
-  io.predecodeInfo.decodeDirectTail.bits.lower := branchOrJalTarget(19, 0)
-  io.predecodeInfo.decodeDirectTail.bits.tarStat := TargetStatus.fromTarget(startPC, branchOrJalTarget, 20)
-  io.predecodeInfo.isRVC := VecInit(isRvc.zip(instEnd).map { case (rvc, end) => rvc && end })
-  io.instEnd := instEnd
+  val normalInfo = Wire(new PredecodeInfo)
+  normalInfo.end.endOffset := finalOffset
+  normalInfo.end.taken := finalTaken
+  normalInfo.end.cfiAttribute := finalAttribute
+  normalInfo.end.target := takenTarget
+  normalInfo.redirectValid := endOffsetMismatch || takenMismatch || targetMismatch || needsIndirectTarge || rasActionMismatch
+  normalInfo.ftbAlias := ftbAlias
+  normalInfo.decodeDirectTail.valid := finalIsInst && (finalCfi.jal || finalCfi.jalr)
+  normalInfo.decodeDirectTail.bits.offset := finalOffset
+  normalInfo.decodeDirectTail.bits.cfiAttribute := finalAttribute
+  normalInfo.decodeDirectTail.bits.lower := branchOrJalTarget(19, 0)
+  normalInfo.decodeDirectTail.bits.tarStat := TargetStatus.fromTarget(startPC, branchOrJalTarget, 20)
+  normalInfo.isRVC := VecInit(isRvc.zip(instEnd).map { case (rvc, end) => rvc && end })
+
+  val exceptionInfo = WireDefault(0.U.asTypeOf(new PredecodeInfo))
+  // The fault ends at slot 0. A carried low half places its instruction PC one slot earlier.
+  exceptionInfo.isRVC(0) := !lastIsHalfRviReg
+
+  io.predecodeInfo := Mux(io.req.hasException, exceptionInfo, normalInfo)
+  io.instEnd := Mux(io.req.hasException, 1.U.asTypeOf(instEnd), instEnd)
 
   when(flush) {
     lastIsHalfRviReg := false.B

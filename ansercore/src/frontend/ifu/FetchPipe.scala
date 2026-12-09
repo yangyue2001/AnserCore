@@ -103,15 +103,16 @@ class FetchPipe extends IFUModule with HasICacheParameters {
   predecode.io.req.fetchBlock.end := io.predecodeQueryResp.end
   predecode.io.req.ftbSlots := io.predecodeQueryResp.ftbSlots
   predecode.io.req.inst := s2Inst
+  predecode.io.req.hasException := s2HasException
   predecode.io.fire := s2Fire && !s2HasException
   predecode.io.flush := io.flush || (s2Fire && s2HasException)
 
   io.toIBuffer.bits.ftqPtr := s2Fetch.ftqPtr
   io.toIBuffer.bits.except := s2Except
   io.toIBuffer.bits.slots := Mux(s2HasException, 0.U.asTypeOf(s2Inst), s2Inst)
-  io.toIBuffer.bits.slotInstEnd := Mux(s2HasException, 1.U.asTypeOf(predecode.io.instEnd), predecode.io.instEnd)
-  io.toIBuffer.bits.lastSlotOffset := Mux(s2HasException, 0.U, predecode.io.predecodeInfo.end.endOffset)
-  io.toFTQ.predecodeUpdate.valid := s2Fire && !s2HasException
+  io.toIBuffer.bits.slotInstEnd := predecode.io.instEnd
+  io.toIBuffer.bits.lastSlotOffset := predecode.io.predecodeInfo.end.endOffset
+  io.toFTQ.predecodeUpdate.valid := s2Fire
   io.toFTQ.predecodeUpdate.bits.startPC := s2Fetch.startPC
   io.toFTQ.predecodeUpdate.bits.preDecodeInfo := predecode.io.predecodeInfo
   predecodeRedirect := io.toFTQ.predecodeUpdate.valid && predecode.io.predecodeInfo.redirectValid

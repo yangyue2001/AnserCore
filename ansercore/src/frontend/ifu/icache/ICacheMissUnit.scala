@@ -25,15 +25,19 @@ class ICacheMissUnit extends ICacheModule {
   io.alloc.ready := freeEntries.orR
 
   val lookupHits = Wire(Vec(NumMshrs, Bool()))
+  val reservedWays = Wire(Vec(NumMshrs, UInt(numWays.W)))
   val fetchHits = Wire(Vec(NumMshrs, Bool()))
   for ((entry, idx) <- mshrs.zipWithIndex) {
     val pending = entry.isPending
-    lookupHits(idx) := pending && entry.setIdx === io.lookupProbe.setIdx && entry.tag === io.lookupProbe.tag
-    val refillWritesNow = entry.state === MSHRState.refill && refillFire && buffer.idx === idx.U
-    fetchHits(idx) := pending && !refillWritesNow && entry.setIdx === io.fetchProbe.setIdx &&
+    val lookupSetHit = pending && entry.setIdx === io.lookupProbe.setIdx
+    lookupHits(idx) := lookupSetHit && entry.tag === io.lookupProbe.tag
+    reservedWays(idx) := Mux(lookupSetHit, entry.refillWay, 0.U)
+    val refillAvailable = entry.state === MSHRState.refill && buffer.idx === idx.U && io.refill.req.ready
+    fetchHits(idx) := pending && !refillAvailable && entry.setIdx === io.fetchProbe.setIdx &&
       (entry.refillWay & io.fetchProbe.wayOH).orR
   }
   io.lookupProbe.pendingLineWayOH := Mux1H(lookupHits.toSeq, mshrs.map(_.refillWay))
+  io.lookupProbe.reservedWayMask := reservedWays.reduce(_ | _)
   // The queue can forward a newly allocated way before its MSHR is registered.
   val allocatingProbedWay = io.alloc.fire && io.alloc.bits.setIdx === io.fetchProbe.setIdx &&
     (io.alloc.bits.wayOH & io.fetchProbe.wayOH).orR

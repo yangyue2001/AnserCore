@@ -82,6 +82,7 @@ class MSHRLookupProbeIO extends ICacheBundle {
   val setIdx = Output(UInt(SetIdxWidth.W))
   val tag = Output(UInt(TagWidth.W))
   val pendingLineWayOH = Input(UInt(numWays.W))
+  val reservedWayMask = Input(UInt(numWays.W))
 }
 
 class MSHRFetchProbeIO extends ICacheBundle {

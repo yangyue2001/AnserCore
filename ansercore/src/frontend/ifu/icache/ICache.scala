@@ -91,7 +91,8 @@ class ICache extends ICacheModule {
 
   // S2: lookup 输出整行 tag，fetch 按 s2FetchWayOH 选择一路窗口。
   val s2HeldTags = Reg(Vec(numWays, new ICacheTagEntry))
-  val s2TagWriteHit = s1RefillFire && s1RefillSet === io.lookup.s2SetIdx
+  // S2 用已就绪的回填判断重定向，当拍的 flush 只取消实际写入。
+  val s2TagWriteHit = s1RefillValid && s1RefillSet === io.lookup.s2SetIdx
   when(io.lookup.s1Fire) {
     s2HeldTags := s1Tags
   }.elsewhen(s2TagWriteHit) {
@@ -100,7 +101,7 @@ class ICache extends ICacheModule {
   io.lookup.s2Tags := Mux(s2TagWriteHit, s1RefillTags, s2HeldTags)
 
   def fetchRefillWays(req: ICacheDataReadReq): UInt =
-    Mux(s1RefillFire && req.setIdx === s1RefillSet, refillWay & req.readWayMask, 0.U)
+    Mux(s1RefillValid && req.setIdx === s1RefillSet, refillWay & req.readWayMask, 0.U)
 
   def fetchRefillWindow(offset: UInt): Vec[UInt] = {
     val bitOffset = offset << log2Ceil(MinInstBytes * 8)

@@ -69,7 +69,8 @@ class LookupPipe extends IFUModule with HasICacheParameters with ICacheHelper wi
   val s2AccessFault = s2Tlb.accessFault || !io.mmu.pmp.resp.allowFetch || !io.mmu.pma.resp.allowFetch
   val s2UsesCache = !s2Tlb.pageFault && !s2AccessFault && io.mmu.pma.resp.cacheable && io.mmu.pma.resp.memory
 
-  val s2CacheHitWayOH = VecInit(io.cache.s2Tags.map(entry => entry.valid && entry.tag === s2Tag)).asUInt
+  val s2TagHitWayOH = VecInit(io.cache.s2Tags.map(entry => entry.valid && entry.tag === s2Tag)).asUInt
+  val s2CacheHitWayOH = s2TagHitWayOH & ~io.cache.mshrProbe.reservedWayMask
   val s2CacheHit = s2CacheHitWayOH.orR
   io.cache.mshrProbe.setIdx := s2SetIdx
   io.cache.mshrProbe.tag := s2Tag

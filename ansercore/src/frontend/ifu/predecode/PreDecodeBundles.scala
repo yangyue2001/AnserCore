@@ -41,4 +41,5 @@ class PreDecodeReq extends IFUBundle{
   val inst = Vec(FetchBlockNumSlots, UInt(16.W))
   val fetchBlock = new FetchBlock
   val ftbSlots = new FTBSlots
+  val hasException = Bool()
 }
