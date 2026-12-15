@@ -68,10 +68,11 @@ in a simulation run.
   architectural state, and LightSSS supports debugging. These facilities
   remain useful even when the processor is entirely RTL.
 
-For example, SoftBackend and RVISS both execute instructions, but for
-different purposes. SoftBackend supplies the execution behavior of the
-processor under test. RVISS is an optional independent reference. Replacing
-SoftBackend with RTL should leave us able to check that RTL against RVISS.
+Consider an instruction fetch. Today the RTL frontend calls SoftMMU
+through DPI to translate the fetch address. On an instruction cache miss,
+the memory service supplies the requested cache line over AXI. Once the
+frontend has an RTL MMU, it can perform the translation in hardware and
+drop that DPI call. The same memory service can still handle the refill.
 
 ### What happens during a run?
 
