@@ -13,7 +13,10 @@ INSTALL_DIR := PRJ_ROOT / "install"
 BUILD_JOBS := if env("CONFIG_BUILD_JOBS", "0") == "0" { num_cpus() } else { env("CONFIG_BUILD_JOBS") }
 
 # Fetch and build dependencies under install/, then launch menuconfig
-setup:
+setup: deps menuconfig
+
+# Fetch and install simulator libraries without changing .config
+deps:
     #!/usr/bin/env zsh
     set -euo pipefail
     cd "{{ PRJ_ROOT }}"
@@ -21,15 +24,21 @@ setup:
     if [[ ! -f .west/config ]]; then
         west init --local deps
     fi
-    west update dramsim3
+    west update dramsim3 softfloat
+
+    softfloat="{{ INSTALL_DIR }}/repo/berkeley-softfloat-3"
+    build="$softfloat/build/Linux-x86_64-GCC"
+    make -C "$build" -j "{{ BUILD_JOBS }}" SPECIALIZE_TYPE=RISCV
+    mkdir -p "{{ INSTALL_DIR }}/include/softfloat"
+    cp -f "$softfloat"/source/include/{softfloat,softfloat_types}.h "{{ INSTALL_DIR }}/include/softfloat/"
+    cp -f "$build/softfloat.a" "{{ INSTALL_DIR }}/lib/libsoftfloat.a"
+
     cd "{{ INSTALL_DIR }}/repo/DRAMsim3"
     mkdir -p build && cd build
     cmake -DCOSIM=1 -DCMAKE_POLICY_VERSION_MINIMUM=3.5 ..
     make -j "{{ BUILD_JOBS }}"
     cp -f ../src/cosimulation.h "{{ INSTALL_DIR }}/include/cosimulation.h"
     cp -f libdramsim3.a "{{ INSTALL_DIR }}/lib/libdramsim3.a"
-    cd "{{ PRJ_ROOT }}"
-    just menuconfig
 
 # Configure build and simulator options interactively (saved to .config)
 menuconfig:
