@@ -68,19 +68,12 @@ in a simulation run.
   architectural state, and LightSSS supports debugging. These facilities
   remain useful even when the processor is entirely RTL.
 
-Consider an instruction fetch. Today the RTL frontend calls SoftMMU
-through DPI to translate the fetch address. On an instruction cache miss,
-the memory service supplies the requested cache line over AXI. Once the
-frontend has an RTL MMU, it can perform the translation in hardware and
-drop that DPI call. The same memory service can still handle the refill.
-
 ### What happens during a run?
 
-Session prepares the services and models before the platform resets the
-SoC, because reset itself can trigger [DPI callbacks](rtl-sim/dpi_c).
-In the main loop, each tick evaluates the low and high clock phases.
-The following shows representative interactions, not a single-cycle
-schedule:
+Session advances the simulation one clock cycle at a time. A cycle can
+pass without an instruction committing, and several instructions can
+commit in the same cycle. The diagram shows how the components interact
+across those cycles.
 
 ```text
 Session -> Platform::tick() -> Verilator evaluates the SoC
@@ -97,10 +90,28 @@ Session -> Platform::tick() -> Verilator evaluates the SoC
 Session -> service callbacks -> check progress and termination -> next tick
 ```
 
-For a taken branch, SoftBackend returns a redirect and target PC to the
-RTL frontend. For a store to the UART, it calls the UART model instead of
-writing RAM. These interactions explain why the hardware models need a
-bridge to the RTL, while the simulation loop only needs the Platform API.
+Consider a load instruction (`ld x5, 0(x6)`) that reads from RAM. There
+are two memory accesses to follow:
+
+1. **Fetching the instruction.** The RTL frontend uses SoftMMU to
+   translate the PC. If the instruction misses in the ICache, the frontend
+   waits for a refill over AXI. Session keeps ticking the platform while
+   the request is outstanding.
+2. **Reading the operand.** Once the frontend delivers the PC and
+   instruction through [DPI](rtl-sim/dpi_c/backend_dpi.cpp), SoftBackend
+   uses the address in `x6`. Its [load path](rtl-sim/model/backend/mem.cpp)
+   calls the MMU model directly, checks permissions and reads eight bytes
+   from RAM into `x5`.
+
+At commit, the [commit probe](rtl-sim/dpi_c/difftest_dpi.cpp) reports
+progress to Session. For a normal commit with DiffTest enabled, RVISS advances by the number
+of committed instructions and DiffTest compares the resulting architectural
+state, including `x5`. Cycles spent waiting for the refill do not, by
+themselves, advance RVISS.
+
+This load also illustrates a build dependency: replacing the frontend MMU
+with RTL removes the DPI call in the first step, but SoftBackend still
+needs the C++ translation code in the second.
 
 ## 3. What a dedicated build system provides
 
