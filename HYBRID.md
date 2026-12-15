@@ -1,31 +1,74 @@
 # Hybrid Simulation Prototype
 
-This branch is a design example for [PR #28](https://github.com/Yakkhini/AnserCore/pull/28).
-It combines an RTL frontend with a software execution backend and MMU.
-The proposal is to **keep just as the command runner and give rtl-sim its
-own build rules**. CMake and Ninja are one implementation of that proposal.
+For [PR #28](https://github.com/Yakkhini/AnserCore/pull/28), I propose keeping
+`just` as the command runner and giving `rtl-sim` its own build rules.
+The goal is to define how to build the **common simulation environment once**,
+then let each simulation engine supply its hardware model and adapter.
 
-## 1. Motivation
+## 1. Motivation: who builds the simulator today?
 
-The mainline build already supports incremental compilation. The question
-is where to describe dependencies as the simulator grows.
+Before this PR, we already had a build system. We used the one Verilator
+generated for us:
 
-In the original flow, the [Justfile](Justfile) assembled the source list,
-compiler flags and libraries for Verilator. Verilator generated a Makefile
-that built the executable. This works well when most sources belong to a
-single simulator and nearly every configuration needs the same files.
+```text
+just compile
+  |-- Mill / Chisel  -> SystemVerilog
+  |-- shell recipe   -> collect RTL and C++ sources, flags and libraries
+  |-- verilator      -> generate the C++ model and VTop.mk
+  +-- make -f VTop.mk
+        |-- compile the model and Verilator runtime
+        |-- compile our simulator sources
+        +-- link ansercore
+```
 
-The hybrid design changes that assumption. For example, replacing the
-frontend's software MMU with RTL would remove its DPI adapter, but the
-software backend would still need address translation for loads and stores.
-A build rule that treats "MMU enabled" as a single switch would miss this
-distinction. The rule should be visible next to the code that depends on it
-and reusable by every simulator that hosts those models.
+This is a good fit for one Verilator executable. Make already tracks file
+dependencies and supports incremental compilation. The limitation is that
+the only build target tying our C++ code together belongs to Verilator.
+If we want to run the same memory service and software backend with another
+engine, what should we reuse from that flow?
 
-## 2. Architecture
+We can call another tool from a Justfile. The harder part is deciding what
+to pass to it. Consider the inputs a recipe would have to assemble as the
+hardware and simulator configurations grow:
 
-The diagram groups components by responsibility. It is not a C++ ownership
-tree: the MMU, for example, is shared code used by two callers.
+```text
+# Illustrative recipe logic, not the current Justfile
+if software_backend:
+    common_sources += backend sources
+    includes       += SoftFloat headers
+    libraries      += SoftFloat
+    definitions    += EMU_SOFT_BACKEND
+if software_backend or software_mmu:
+    common_sources += translation model
+if dram == dramsim3:
+    includes       += DRAMsim3 headers
+    libraries      += DRAMsim3
+    definitions    += EMU_DRAMSIM3
+
+if engine == verilator:
+    select DPI adapters, generated probes, runtime and trace options
+    pass common inputs and Verilator inputs to the Verilator build
+if engine == gsim:
+    select the model format, callbacks and runtime required by GSIM
+    pass common inputs and GSIM inputs to its build
+```
+
+We could share these lists in a shell script. But the script would still
+need to keep sources, headers, definitions and link flags consistent across
+consumers. For example, adding DRAMsim3 to a link command is insufficient
+if the executable and the library see different declarations in
+[dram.hpp](rtl-sim/service/memory/dram/dram.hpp).
+
+This is where I would draw the line: **a recipe should say which build to
+run; a build target should say what a component needs.** The configuration
+choices remain, but each dependency has one place to be maintained.
+
+## 2. Architecture: what can be shared?
+
+There are two independent choices here. The **execution backend** runs
+processor instructions (SoftBackend today, RTL later). The **simulation
+engine** evaluates the hardware design (Verilator today, GSIM planned).
+Changing the engine should not require rewriting instruction semantics.
 
 ```text
                               Session
@@ -43,152 +86,147 @@ tree: the MMU, for example, is shared code used by two callers.
                                                           +-- UART
 ```
 
-[Session](rtl-sim/session/session.cpp) creates the services and makes the
-session available before creating the platform, because reset can already
-trigger DPI callbacks. Memory must be ready before DiffTest copies the
-program image to the reference. In the main loop, Session advances the
-platform by one tick, then invokes the active services' rising-edge handlers.
+This is a map of responsibilities. Simple memory and DRAMsim3 are
+alternatives; RVISS is an optional reference, not the execution backend.
 
-- **Platform** drives reset, clocking, model evaluation and waveforms.
-  The [Verilator implementation](rtl-sim/platform/verilator/verilator.cpp)
-  owns the generated model. Session talks to the [Platform interface](rtl-sim/platform/platform.hpp).
-- **Services** manage simulation-wide tasks: memory, differential checking
-  and LightSSS. The [service registry](rtl-sim/service/service.cpp) connects
-  option parsing with service creation.
-- **Models** implement instruction execution, address translation and
-  device behavior. The [DPI adapters](rtl-sim/dpi_c) translate signals and
-  callbacks into C++ calls. They are separate from the model algorithms.
-
-Two paths illustrate what crosses that boundary:
-
-```text
-RTL fetch --> MMU DPI -------------------------+
-                                               +--> Mmu::translate()
-RTL --> backend DPI --> SoftBackend --> memory -+
-                            |
-                            +--> FP operations --> SoftFloat
-
-DUT commit probes --> DiffTest --> compare with RVISS (optional)
-```
-
-SoftBackend executes instructions for the DUT. RVISS is a separately loaded
-reference used to check architectural state. The simulator can run without it.
-
-## 3. Build Requirements
-
-The build has two kinds of work: generating the hardware model and building
-the software that drives it. Editing a device model should not require the
-developer to rerun Chisel. Changing the hardware configuration does require
-regenerating the RTL and matching adapters.
-
-```text
-just setup     --> West: fetch pinned sources --> build and install libraries
-               --> menuconfig: save .config
-
-just compile   --> just sv: Mill + Chisel --> SoC SystemVerilog and probes
-               --> just sim-build: CMake + Ninja
-                         |
-                         +-- rtlsim (librtlsim.a)
-                         |     Session, services, software models
-                         |
-                         +-- ansercore (executable)
-                               main, VerilatorPlatform, DPI, probes,
-                               generated SoC model, runtime and FST tracing
-                               + links rtlsim
-```
-
-The following decisions happen at different stages:
-
-| Dependency | Selection rule | Where it matters |
+| Layer | Responsibility | What depends on the engine? |
 | --- | --- | --- |
-| SoftFloat | SoftBackend needs floating-point operations | Compile backend sources with its headers and link the archive |
-| MMU model | SoftBackend **or** SoftMMU needs translation | Compile the implementation once into rtlsim |
-| MMU DPI adapter | Only the frontend's SoftMMU uses this interface | Compile into the simulator executable |
-| DRAMsim3 | Selected instead of simple memory | Keep the memory API and linked library consistent |
-| RVISS | DiffTest enabled at runtime | Load the reference dynamically; no fixed link dependency |
-| Verilator | Current simulation engine | Generate the model and compile its runtime, probes and trace support |
+| [Session](rtl-sim/session/session.cpp) | Own the simulation lifecycle, advance one tick, invoke service callbacks and handle termination. | Calls the Platform interface rather than the generated model directly. |
+| [Platform](rtl-sim/platform/platform.hpp) | Drive reset, clocks, model evaluation, tracing and shutdown. | The [Verilator implementation](rtl-sim/platform/verilator/verilator.cpp) owns the generated model. |
+| [Services](rtl-sim/service/service.cpp) | Provide memory, differential checking and LightSSS support. | Timing, commit sampling and process cloning need a compatible platform. |
+| [Models](rtl-sim/model) | Implement instruction execution, address translation and device behavior. | Model code should not need generated RTL headers. |
+| [Adapters](rtl-sim/dpi_c) | Translate hardware requests and commit events into C++ calls. | The current path uses DPI; another engine may require a different bridge. |
 
-West pins revisions in [deps/west.yml](deps/west.yml). Installing a library
-during setup does not mean every simulator configuration links it.
-
-## 4. Design Considerations
-
-### What if the rules stay in the Justfile?
-
-We could keep calling Verilator's generated Makefile. The extra work in the
-recipe would be deciding what to pass to it. Even for the MMU example,
-the recipe would need two separate conditions. In pseudocode:
+For example, the frontend and backend use the same translation algorithm
+through different entry points:
 
 ```text
-if software_backend or software_mmu:
-    add mmu.cpp to common sources
-
-if software_mmu:
-    add mmu_dpi.cpp to the engine adapter sources
+RTL fetch  -> MMU DPI adapter ------+
+                                    +--> Mmu::translate()
+SoftBackend load/store -------------+
 ```
 
-A second engine could reuse the first list but might not use DPI at all.
-Each engine would need the right subset of source files, include paths,
-definitions and link flags. Copying the conditions into both recipes risks
-drift. Sharing shell arrays avoids duplication, but then the shell code
-must define how each group of sources exports its dependencies to callers.
+Replacing the frontend MMU removes the first path. It does not remove the
+second. This is a concrete reason to separate a model from its adapter.
 
-That is the point at which I would give the common code a build target of
-its own. The Justfile can still show exactly when we fetch dependencies,
-generate RTL, build the simulator and launch it. The build system describes
-which files and libraries each target needs.
+## 3. Build requirements: what belongs to each target?
 
-### Why an internal static library?
+The [Justfile](Justfile) keeps the workflow visible. Setup uses West to
+fetch [pinned sources](deps/west.yml) and invokes each dependency's build.
+`just compile` runs RTL generation followed by the simulator build.
+`just sim-build` reuses existing RTL after C++ edits.
 
-The [rtlsim target](rtl-sim/CMakeLists.txt) gives Session, services and
-models a single name that an executable can link. It is an internal build
-boundary, not a new repository or a stable public ABI. The
-[Verilator target](rtl-sim/platform/verilator/CMakeLists.txt) supplies the
-platform implementation, generated model and DPI adapters. A second target
-could link the same library when its configuration and ABI match.
+The prototype uses two CMake targets. The executable links the library;
+the library does not compile the Verilator model.
 
-This separation has limits today. CMake still configures the Verilator
-subdirectory unconditionally, so configuring the project requires generated
-RTL and Verilator. A static archive alone does not make the framework
-independently runnable.
+```text
+Kconfig -> .config                    Mill / Chisel
+              |                            |
+              v                            v
+       common C++ sources          SoC SystemVerilog + probes
+              |                            |
+              v                            v
+        librtlsim.a               Verilator model + runtime
+              |                            |
+              +------------+---------------+
+                           |
+             main + platform + DPI adapters
+                           |
+                           v
+                       ansercore
+```
 
-### Why try CMake, and what does it hide?
+| Decision | [Common library](rtl-sim/CMakeLists.txt) | [Verilator executable](rtl-sim/platform/verilator/CMakeLists.txt) |
+| --- | --- | --- |
+| SoftBackend | Compile the execution model and declare the SoftFloat dependency. | Include the backend DPI adapter. |
+| Translation | Compile the MMU model once if either software consumer needs it. | Include the MMU DPI adapter only for SoftMMU. |
+| Memory | Select the memory API and, for DRAMsim3, its headers and archive. | Use the same API as the library. |
+| DiffTest | Compare architectural state and load [RVISS](rtl-sim/service/difftest/ref/ref.cpp) at runtime when requested. | Compile commit probes and forward events. |
+| Waveforms | No FST implementation required. | Enable FST in both the model and platform adapter. |
 
-CMake lets us declare a dependency at the target that introduces it.
-For example, `EMU_DRAMSIM3` changes declarations in
-[shared headers](rtl-sim/service/memory/dram/dram.hpp). Making it public on
-`rtlsim` keeps consumers consistent. In contrast, `EMU_TRACE_FST` is private
-to the Verilator executable. The `verilate()` integration supplies generated
-sources and runtime support, and Ninja executes the build graph.
+## 4. Design considerations: why a library and a build system?
 
-The cost is that reading the executable's build file alone no longer reveals
-all its flags. A reviewer can inspect the generated commands with
-`ninja -C out/sim/gcc -t commands ansercore` for the GNU configuration.
-That helps diagnose a build, but does not replace readable source rules.
+An internal static library gives the engine a concrete input: link
+`rtlsim` instead of reconstructing the source list for Session, services
+and models. It needs no separate repository or system installation.
+Different engines can reuse the same archive when the ABI, toolchain and
+configuration match. Otherwise they can still reuse the same build rules.
 
-An explicit GNU Makefile under `rtl-sim/` could provide the same target
-boundary while retaining Verilator's native Make flow. We would then own
-the rules for propagating common flags, tracking configuration changes and
-linking the archive. The decision is whether CMake saves enough of that
-work to justify its indirection.
+The archive alone is not enough. It does not package SoftFloat or DRAMsim3
+inside it, or tell a consumer which macros affect public headers. The final
+link still has to resolve those libraries. A project-owned build target
+can carry those requirements alongside the archive.
 
-## 5. Future Extensions
+**Why CMake here?** The executable declares `target_link_libraries(ansercore PRIVATE rtlsim)`. CMake carries the required libraries to the final link
+and propagates public definitions such as `EMU_DRAMSIM3`. The Verilator
+target keeps `EMU_TRACE_FST` private and uses `verilate()` for generated
+sources and runtime support. Ninja executes the resulting build graph.
 
-Only Verilator with SoftBackend and SoftMMU is implemented here. The next
-steps below are design questions, not supported configurations.
+**What becomes less explicit?** Reading the executable's build file alone
+does not reveal every compiler flag. We can keep the public settings small,
+document why each one crosses the boundary, and inspect the generated
+commands with `ninja -C out/sim/gcc -t commands ansercore` for the GNU
+configuration. The prototype still collects some sources by directory;
+explicit source lists are another option if reviewability matters more
+than automatic discovery.
 
-- **RTL MMU.** Replace the fetch translation adapter while keeping the
-  C++ translation model for SoftBackend. This tests whether the two
-  dependencies above are really independent.
-- **RTL backend.** Remove the software execution adapter and SoftFloat
-  dependency when no model needs them. Check that the new commit probes
-  still provide the state and timing expected by DiffTest.
-- **Another engine, such as GSIM.** First establish its model input format,
-  callback mechanism and clock semantics. Then implement a platform adapter
-  and any required replacement for DPI. Verify reset ordering, device
-  accesses and commit sampling before assuming the services are reusable.
+An explicit GNU Makefile under `rtl-sim/` could also build the archive and
+retain Verilator's native Make flow. We would maintain the shared compile
+and link settings ourselves. I favor giving these rules a home in
+`rtl-sim` either way. Whether CMake is worth the extra indirection is a
+separate decision.
 
-A useful test of the design is whether adding another engine requires
-changing the SoftFloat, MMU or memory selection rules. Ideally those rules
-stay with the common library, and only model generation and integration
-change.
+## 5. Planned extensions: changing hardware and simulation engines
+
+The prototype runs with SoftBackend, SoftMMU and Verilator. The following
+are planned changes, not combinations that can be selected and run today.
+
+### Move execution and translation into RTL
+
+| Change | Remove from the software build | Keep |
+| --- | --- | --- |
+| RTL MMU with SoftBackend | Frontend MMU DPI adapter | Translation model for software loads and stores |
+| RTL backend with SoftMMU | Software execution model, backend adapter and its SoftFloat dependency | Translation model and frontend MMU adapter |
+| Both in RTL | Both software adapters and the translation model if unused | Session, memory, devices and differential checking |
+
+Each transition must also change the Chisel design. Replacing SoftBackend
+requires validating the RTL commit signals used by DiffTest, not just
+removing C++ files.
+
+### Support a second simulation engine
+
+The proposed build selects one engine path for a given configuration.
+The two paths below show alternatives, not two engines running together.
+
+```text
+                       Common C++ build
+                              |
+                         librtlsim.a
+                       /              \
+                      /                \
+    Verilator path (current)         GSIM path (planned)
+    ------------------------         -------------------
+    SystemVerilog from Chisel        Accepted design input
+    Verilator model + runtime        GSIM model + runtime
+    Platform + DPI adapters          Platform + callback adapters
+                 |                               |
+                 v                               v
+       Link with rtlsim                Integrate with rtlsim
+                 |                               |
+                 v                               v
+       Verilator simulator             GSIM simulator
+```
+
+Today CMake always enters the Verilator subdirectory, so configuration
+still requires Verilator and generated RTL. The next step would be to
+select an engine before loading its build rules. Only that engine should
+require its own tools, input format and generated files.
+
+For GSIM, we first need to verify the model input format and whether its
+runtime can link a host C++ library directly. If it cannot, the adapter
+must use the integration mechanism GSIM provides. We also need to validate
+reset callbacks, clock ordering, memory responses and commit sampling.
+
+The test for this design is specific: **can we add the GSIM path without
+copying the SoftFloat, translation and memory selection rules into a
+second recipe?** That is the benefit I want from a dedicated build system.
