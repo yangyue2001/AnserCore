@@ -8,8 +8,46 @@ config BUILD_JOBS
     default 0
     range 0 1024
     help
-      Number of parallel jobs for dependency and simulator builds. Set to 0 to
+      Number of parallel jobs passed to make (-j). Set to 0 to
       automatically use all available CPU cores.
+
+menu "Hardware Configuration"
+
+choice
+    prompt "Backend implementation"
+    default BACKEND_SOFT
+
+config BACKEND_SOFT
+    bool "SoftBackend"
+
+config BACKEND_RTL
+    bool "RTL Backend (not implemented)"
+
+endchoice
+
+config BACKEND
+    string
+    default "rtl" if BACKEND_RTL
+    default "soft"
+
+choice
+    prompt "MMU implementation"
+    default MMU_SOFT
+
+config MMU_SOFT
+    bool "SoftMMU"
+
+config MMU_RTL
+    bool "RTL MMU (not implemented)"
+
+endchoice
+
+config MMU
+    string
+    default "rtl" if MMU_RTL
+    default "soft"
+
+endmenu
 
 menu "RTL Simulator"
 

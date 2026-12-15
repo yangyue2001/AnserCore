@@ -1,11 +1,9 @@
-/*
- * SPDX-FileCopyrightText: 2026 ECOS Team <ecos-all@ict.ac.cn>
- *
- * SPDX-License-Identifier: MulanPSL-2.0
- */
+// SPDX-FileCopyrightText: 2026 ECOS Team <ecos-all@ict.ac.cn>
+//
+// SPDX-License-Identifier: MulanPSL-2.0
 
-#ifndef SIM_SERVICE_LIGHTSSS_HPP
-#define SIM_SERVICE_LIGHTSSS_HPP
+#ifndef SIM_SERVICE_LIGHTSSS_H
+#define SIM_SERVICE_LIGHTSSS_H
 
 #include <cstdint>
 #include <deque>
@@ -14,40 +12,40 @@
 #include "service/service.hpp"
 
 class OptionSet;
-struct LightSSSShare;
+struct LightsssShare;
 
-struct LightSSSConfig {
-  bool enabled = false;
+struct LightsssConfig {
+  bool enable = false;
   uint32_t slots = 2;
-  uint32_t interval = 10;
+  uint32_t interval = 1;
 };
 
-class LightSSSService final : public SimService {
-public:
-  explicit LightSSSService(LightSSSConfig settings);
-  ~LightSSSService() override;
+class LightsssService final : public SimService {
+ public:
+  explicit LightsssService(LightsssConfig config);
+  ~LightsssService() override;
 
-  const char *name() const override { return "lightsss"; }
-  bool on_rising_edge() override;
+  const char* name() const override { return "lightsss"; }
+  bool on_posedge() override;
   void finish(bool error) override;
 
-private:
+ private:
   void check_config();
   bool spawn();
-  void wake_up();
+  void wakeup();
   void clear_children();
 
-  LightSSSConfig config_values;
-  bool is_child;
-  bool has_forked;
-  uint64_t interval_milliseconds;
-  uint64_t last_fork_milliseconds;
-  LightSSSShare *share;
-  std::deque<int> children;
+  LightsssConfig config_;
+  bool is_child_;
+  bool have_forked_;
+  uint64_t interval_ms_;
+  uint64_t last_fork_ms_;
+  LightsssShare* share_;
+  std::deque<int> slots_;
 };
 
-void register_lightsss_options(OptionSet &options);
+void register_lightsss_options(OptionSet& options);
 std::unique_ptr<SimService> create_lightsss();
-bool is_lightsss_enabled();
+bool lightsss_enabled();
 
 #endif

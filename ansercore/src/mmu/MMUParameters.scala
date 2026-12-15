@@ -4,4 +4,4 @@
 
 package ansercore.mmu
 
-case class MMUParameters(svMode: SvMode = SvMode.Sv48)
+case class MMUParameters(svMode: SvMode = SvMode.Sv48, useSoftMmu: Boolean = true)

@@ -47,8 +47,19 @@ menuconfig:
 # Generate SystemVerilog files under out/verilog
 sv:
     #!/usr/bin/env zsh
-    set -e
-    mill -i ansercore.run
+    set -eu
+    args=(--difftest)
+    case "${CONFIG_BACKEND:-}" in
+        soft) ;;
+        rtl) args+=(--hardware-backend) ;;
+        *) echo "Missing or invalid CONFIG_BACKEND; run just menuconfig" >&2; exit 1 ;;
+    esac
+    case "${CONFIG_MMU:-}" in
+        soft) ;;
+        rtl) args+=(--hardware-mmu) ;;
+        *) echo "Missing or invalid CONFIG_MMU; run just menuconfig" >&2; exit 1 ;;
+    esac
+    mill -i ansercore.runMain soc.Main "$args[@]"
     echo "SystemVerilog files are generated."
 
 # Build the simulator using existing RTL (after just sv)

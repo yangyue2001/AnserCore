@@ -4,35 +4,26 @@
  * SPDX-License-Identifier: MulanPSL-2.0
  */
 
-#include <cstdio>
-#include <exception>
-
-#include "dpi_c/dpi.hpp"
 #include "session/options.hpp"
 #include "session/session.hpp"
 
-int main(int argc, char **argv) {
+int main(int argc, char** argv) {
   OptionSet options;
   register_platform_options(options);
   register_service_options(options);
-  register_dpi_options(options);
+  register_session_options(options);
 
   ParseStatus parsed = options.parse(argc, argv);
-  if (parsed == ParseStatus::HELP) {
+  if (parsed == ParseStatus::Help) {
     options.print(argv[0]);
     return 0;
   }
-  if (parsed == ParseStatus::ERROR) {
+  if (parsed == ParseStatus::Error) {
     return 1;
   }
 
-  try {
-    Session simulation(argc, argv);
-    simulation.run();
-    simulation.finish();
-    return simulation.state() != SessionState::NORMAL;
-  } catch (const std::exception &error) {
-    std::fprintf(stderr, "%s\n", error.what());
-    return 1;
-  }
+  Session session(argc, argv);
+  session.run();
+  session.finish();
+  return session.state() != SessionState::kNormal;
 }

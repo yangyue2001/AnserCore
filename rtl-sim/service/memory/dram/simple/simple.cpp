@@ -1,8 +1,6 @@
-/*
- * SPDX-FileCopyrightText: 2026 ECOS Team <ecos-all@ict.ac.cn>
- *
- * SPDX-License-Identifier: MulanPSL-2.0
- */
+// SPDX-FileCopyrightText: 2026 ECOS Team <ecos-all@ict.ac.cn>
+//
+// SPDX-License-Identifier: MulanPSL-2.0
 
 #include <cstdint>
 #include <deque>
@@ -12,8 +10,8 @@
 
 namespace {
 
-class SimpleDRAM final : public DRAMModel {
-public:
+class SimpleDram final : public DramModel {
+ public:
   bool accept(uint64_t, bool) override { return true; }
 
   bool request(uint64_t, bool is_write, uint32_t id) override {
@@ -23,8 +21,8 @@ public:
 
   void tick() override {}
 
-  bool complete(bool is_write, uint32_t *id) override {
-    std::deque<uint32_t> &pending = queue(is_write);
+  bool complete(bool is_write, uint32_t* id) override {
+    std::deque<uint32_t>& pending = queue(is_write);
     if (pending.empty()) {
       return false;
     }
@@ -33,21 +31,21 @@ public:
     return true;
   }
 
-private:
-  std::deque<uint32_t> &queue(bool is_write) {
-    return is_write ? writes : reads;
+ private:
+  std::deque<uint32_t>& queue(bool is_write) {
+    return is_write ? writes_ : reads_;
   }
 
-  std::deque<uint32_t> reads;
-  std::deque<uint32_t> writes;
+  std::deque<uint32_t> reads_;
+  std::deque<uint32_t> writes_;
 };
 
-} // namespace
+}  // namespace
 
 #ifndef EMU_DRAMSIM3
 
-std::unique_ptr<DRAMModel> create_dram() {
-  return std::make_unique<SimpleDRAM>();
+std::unique_ptr<DramModel> create_dram() {
+  return std::make_unique<SimpleDram>();
 }
 
 #endif

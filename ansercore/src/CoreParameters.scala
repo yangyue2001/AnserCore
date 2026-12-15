@@ -13,8 +13,17 @@ case class Parameters(
   decodeWidth:        Int                = 4,
   numPredQueryPorts:  Int                = 1,
   frontendParameters: FrontendParameters = FrontendParameters(),
+  impPMPNum:          Int                = 32,
   mmuParameters:      MMUParameters      = MMUParameters(),
+  useSoftBackend:     Boolean            = true,
 )
+
+object Parameters {
+  def fromArgs(args: Array[String]): Parameters = Parameters(
+    useSoftBackend = !args.contains("--hardware-backend"),
+    mmuParameters = MMUParameters(useSoftMmu = !args.contains("--hardware-mmu")),
+  )
+}
 
 trait HasAnserParameters {
   implicit val p: Parameters = Parameters()

@@ -1,47 +1,104 @@
-/*
- * SPDX-FileCopyrightText: 2026 ECOS Team <ecos-all@ict.ac.cn>
- *
- * SPDX-License-Identifier: MulanPSL-2.0
- */
+// SPDX-FileCopyrightText: 2026 ECOS Team <ecos-all@ict.ac.cn>
+//
+// SPDX-License-Identifier: MulanPSL-2.0
 
 #include "session/session.hpp"
 
-Session::Session(int argc, char **argv)
-    : current_state(SessionState::NORMAL), services(create_services()),
-      dpi_modules(create_dpi_modules()),
-      sim_platform(create_platform(argc, argv)) {}
+#include <cassert>
+#include <cinttypes>
+#include <cstdio>
+
+#include "session/options.hpp"
+
+namespace {
+
+Session* current_session = nullptr;
+uint32_t commit_timeout = 0;
+
+}  // namespace
+
+void register_session_options(OptionSet& options) {
+  options.add("commit-timeout", &commit_timeout,
+              "cycles without a commit before failing; 0 disables");
+}
+
+Session::Session(int argc, char** argv)
+    : state_(SessionState::kNormal),
+      services_(create_services()),
+      commit_timeout_(commit_timeout),
+      idle_(0) {
+  // Verilator may invoke DPI callbacks during reset in create_platform().
+  assert(!current_session);
+  current_session = this;
+  try {
+    platform_ = create_platform(argc, argv);
+  } catch (...) {
+    current_session = nullptr;
+    throw;
+  }
+}
+
+Session::~Session() {
+  platform_.reset();
+  current_session = nullptr;
+}
+
+Session& Session::current() {
+  assert(current_session);
+  return *current_session;
+}
+
+Devices& devices() { return Session::current().devices_; }
+
+void session_fail() {
+  if (current_session != nullptr) {
+    current_session->state_ = SessionState::kError;
+  }
+}
+
+void session_progress() {
+  if (current_session != nullptr) {
+    current_session->idle_ = 0;
+  }
+}
 
 void Session::run() {
-  current_state = SessionState::RUNNING;
-  while (!sim_platform->has_finished() &&
-         current_state == SessionState::RUNNING) {
-    sim_platform->tick();
-    for (const std::unique_ptr<SimService> &service : services) {
-      if (!service->on_rising_edge()) {
-        current_state = SessionState::ERROR;
-        return;
+  state_ = SessionState::kRunning;
+  while (!platform_->get_finsh() && state_ == SessionState::kRunning) {
+    if (commit_timeout_ != 0) {
+      idle_ += 1;
+    }
+    platform_->tick();
+    for (const std::unique_ptr<SimService>& service : services_) {
+      if (!service->on_posedge()) {
+        state_ = SessionState::kError;
+        break;
       }
     }
+    if (commit_timeout_ != 0 && idle_ >= commit_timeout_) {
+      std::fprintf(stderr, "no commit for %" PRIu64 " cycles\n", idle_);
+      state_ = SessionState::kError;
+    }
   }
-  if (sim_platform->has_error()) {
-    current_state = SessionState::ERROR;
-  } else if (current_state == SessionState::RUNNING) {
-    current_state = SessionState::NORMAL;
+  if (platform_->get_error()) {
+    state_ = SessionState::kError;
+  } else if (state_ == SessionState::kRunning) {
+    state_ = SessionState::kNormal;
   }
 }
 
 void Session::finish() {
-  sim_platform->finish();
-  bool error = current_state == SessionState::ERROR;
-  for (const std::unique_ptr<SimService> &service : services) {
+  platform_->finish();
+  bool error = state_ == SessionState::kError;
+  for (const std::unique_ptr<SimService>& service : services_) {
     service->finish(error);
   }
-  switch (current_state) {
-  case SessionState::ERROR:
-    break;
-  case SessionState::NORMAL:
-    break;
-  case SessionState::RUNNING:
-    break;
+  switch (state_) {
+    case SessionState::kError:
+      break;
+    case SessionState::kNormal:
+      break;
+    case SessionState::kRunning:
+      break;
   }
 }

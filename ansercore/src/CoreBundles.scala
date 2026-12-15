@@ -40,3 +40,9 @@ class BackendRedirect extends AnserBundle {
 object BackendFetchAction extends ChiselEnum {
   val replayInst, nextInst, useTarget, waitForResume = Value
 }
+
+object PrivMode extends ChiselEnum{
+  val uMode = Value("b00".U(2.W))
+  val sMode = Value("b01".U(2.W))
+  val mMode = Value("b11".U(2.W))
+}
