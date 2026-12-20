@@ -1,0 +1,134 @@
+/*
+ * SPDX-FileCopyrightText: 2026 ECOS Team <ecos-all@ict.ac.cn>
+ *
+ * SPDX-License-Identifier: MulanPSL-2.0
+ */
+
+#include "model/backend/exec.hpp"
+
+namespace backend {
+
+namespace {
+
+uint64_t sext_len(uint64_t value, unsigned size) {
+  if (size == 4) {
+    return static_cast<uint64_t>(
+        static_cast<int64_t>(static_cast<int32_t>(value)));
+  }
+  return value;
+}
+
+uint64_t mask_len(unsigned size) {
+  return size == 8 ? ~0ull : (1ull << (size * 8)) - 1ull;
+}
+
+void reserve(HartState &hart, uint64_t addr, unsigned size) {
+  hart.lr.valid = true;
+  hart.lr.addr = addr;
+  hart.lr.len = static_cast<uint8_t>(size);
+}
+
+bool reserved(const HartState &hart, uint64_t addr, unsigned size) {
+  return hart.lr.valid && hart.lr.addr == addr && hart.lr.len == size;
+}
+
+ExecResult amo(ExecContext &ctx, unsigned size, int op) {
+  uint64_t addr = ctx.hart.gpr.read(ctx.operands.rs1);
+  uint64_t src = ctx.hart.gpr.read(ctx.operands.rs2) & mask_len(size);
+  ctx.hart.lr.valid = false;
+  uint64_t pa = 0;
+  ExecResult fault = atomic_address(ctx, addr, size, true, &pa);
+  if (fault.fault)
+    return fault;
+  uint64_t loaded = read_ram(ctx.memory, pa, size);
+  int64_t signed_old = static_cast<int64_t>(sext_len(loaded, size));
+  int64_t signed_src = static_cast<int64_t>(sext_len(src, size));
+  uint64_t result = 0;
+  switch (op) {
+  case 0:
+    result = loaded + src;
+    break;
+  case 1:
+    result = src;
+    break;
+  case 4:
+    result = loaded ^ src;
+    break;
+  case 8:
+    result = loaded | src;
+    break;
+  case 12:
+    result = loaded & src;
+    break;
+  case 16:
+    result = signed_old < signed_src ? loaded : src;
+    break;
+  case 20:
+    result = signed_old > signed_src ? loaded : src;
+    break;
+  case 24:
+    result = loaded < src ? loaded : src;
+    break;
+  case 28:
+    result = loaded > src ? loaded : src;
+    break;
+  default:
+    return exec_fault(EXC_ILLEGAL, ctx.inst);
+  }
+  write_ram(ctx.memory, pa, size, result & mask_len(size));
+  ctx.hart.gpr.write(ctx.operands.rd, sext_len(loaded, size));
+  return fault;
+}
+
+ExecResult lr(ExecContext &ctx, unsigned size) {
+  uint64_t addr = ctx.hart.gpr.read(ctx.operands.rs1);
+  uint64_t pa = 0;
+  ExecResult fault = atomic_address(ctx, addr, size, false, &pa);
+  if (fault.fault)
+    return fault;
+  uint64_t loaded = read_ram(ctx.memory, pa, size);
+  reserve(ctx.hart, pa, size);
+  ctx.hart.gpr.write(ctx.operands.rd, sext_len(loaded, size));
+  return fault;
+}
+
+ExecResult sc(ExecContext &ctx, unsigned size) {
+  uint64_t addr = ctx.hart.gpr.read(ctx.operands.rs1);
+  uint64_t pa = 0;
+  ExecResult fault = atomic_address(ctx, addr, size, true, &pa);
+  bool hit = !fault.fault && reserved(ctx.hart, pa, size);
+  ctx.hart.lr.valid = false;
+  if (fault.fault)
+    return fault;
+  if (hit)
+    write_ram(ctx.memory, pa, size, ctx.hart.gpr.read(ctx.operands.rs2));
+  ctx.hart.gpr.write(ctx.operands.rd, hit ? 0 : 1);
+  return fault;
+}
+
+} // namespace
+
+ExecResult exec_lr_w(ExecContext &ctx) { return lr(ctx, 4); }
+ExecResult exec_lr_d(ExecContext &ctx) { return lr(ctx, 8); }
+ExecResult exec_sc_w(ExecContext &ctx) { return sc(ctx, 4); }
+ExecResult exec_sc_d(ExecContext &ctx) { return sc(ctx, 8); }
+ExecResult exec_amoadd_w(ExecContext &ctx) { return amo(ctx, 4, 0); }
+ExecResult exec_amoadd_d(ExecContext &ctx) { return amo(ctx, 8, 0); }
+ExecResult exec_amoswap_w(ExecContext &ctx) { return amo(ctx, 4, 1); }
+ExecResult exec_amoswap_d(ExecContext &ctx) { return amo(ctx, 8, 1); }
+ExecResult exec_amoxor_w(ExecContext &ctx) { return amo(ctx, 4, 4); }
+ExecResult exec_amoxor_d(ExecContext &ctx) { return amo(ctx, 8, 4); }
+ExecResult exec_amoor_w(ExecContext &ctx) { return amo(ctx, 4, 8); }
+ExecResult exec_amoor_d(ExecContext &ctx) { return amo(ctx, 8, 8); }
+ExecResult exec_amoand_w(ExecContext &ctx) { return amo(ctx, 4, 12); }
+ExecResult exec_amoand_d(ExecContext &ctx) { return amo(ctx, 8, 12); }
+ExecResult exec_amomin_w(ExecContext &ctx) { return amo(ctx, 4, 16); }
+ExecResult exec_amomin_d(ExecContext &ctx) { return amo(ctx, 8, 16); }
+ExecResult exec_amomax_w(ExecContext &ctx) { return amo(ctx, 4, 20); }
+ExecResult exec_amomax_d(ExecContext &ctx) { return amo(ctx, 8, 20); }
+ExecResult exec_amominu_w(ExecContext &ctx) { return amo(ctx, 4, 24); }
+ExecResult exec_amominu_d(ExecContext &ctx) { return amo(ctx, 8, 24); }
+ExecResult exec_amomaxu_w(ExecContext &ctx) { return amo(ctx, 4, 28); }
+ExecResult exec_amomaxu_d(ExecContext &ctx) { return amo(ctx, 8, 28); }
+
+} // namespace backend

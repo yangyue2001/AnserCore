@@ -8,6 +8,9 @@
 
 #include <memory>
 
+#ifdef EMU_SOFT_BACKEND
+#include "model/backend/backend.hpp"
+#endif
 #include "model/device/clint.hpp"
 #include "model/device/plic.hpp"
 #include "model/device/uart.hpp"
@@ -19,11 +22,24 @@ inline void register_model_options(OptionSet &options) {
 }
 
 struct Models {
-  explicit Models(MemoryService &memory) : mmu(memory), dram(create_dram()) {}
+  explicit Models(MemoryService &memory)
+      : mmu(memory),
+#ifdef EMU_SOFT_BACKEND
+        backend(memory, mmu, clint, plic, uart),
+#endif
+        dram(create_dram()) {
+  }
+
+  // The backend keeps references to other members of this instance.
+  Models(const Models &) = delete;
+  Models &operator=(const Models &) = delete;
 
   SoftMMU mmu;
-  std::unique_ptr<DRAMModel> dram;
   SoftCLINT clint;
   SoftPLIC plic;
   SoftUART uart;
+#ifdef EMU_SOFT_BACKEND
+  SoftBackend backend;
+#endif
+  std::unique_ptr<DRAMModel> dram;
 };

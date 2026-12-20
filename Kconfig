@@ -41,6 +41,14 @@ config SIM_CXX
     default "clang++" if SIM_TOOLCHAIN_CLANG
     default "g++"
 
+config SOFT_BACKEND
+    bool "Build the RISC-V software backend model"
+    default n
+    help
+      Build the instruction execution model with Berkeley SoftFloat.
+      Run `just deps build` after enabling it for the first time.
+      This option does not change the generated RTL.
+
 config SIM_ARGS
     string "Default simulator runtime arguments"
     default ""

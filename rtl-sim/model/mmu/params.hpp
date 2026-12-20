@@ -6,6 +6,16 @@
 
 #pragma once
 
+#include <cstdint>
+
+// Physical windows used by PMA checks and the software backend's MMIO path.
+struct PMAParams {
+  static constexpr uint64_t CLINT_BASE = 0x02000000;
+  static constexpr uint64_t PLIC_BASE = 0x0c000000;
+  static constexpr uint64_t UART_BASE = 0x10000000;
+  static constexpr uint64_t RAM_BASE = 0x80000000;
+};
+
 struct MMUParams {
   static constexpr unsigned PA_BITS = 56;
   static constexpr unsigned PMP_ENTRIES = 16;
