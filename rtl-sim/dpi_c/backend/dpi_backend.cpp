@@ -15,8 +15,6 @@
 #include <string>
 
 namespace {
-using DpiLong = unsigned long long; // SystemVerilog longint unsigned
-
 // FrontendExcept encoding, independent of the C++ enum values.
 MMUFault decode_fault(unsigned char raw) {
   switch (raw) {
