@@ -25,8 +25,8 @@ object Main extends App {
 
   val hybrid         = args.contains("--soft-backend")
   ChiselStage.emitSystemVerilogFile(
-    gen         = if (hybrid) new sim.HybridCore else new AnserCore(),
-    args        = Array("--target-dir", if (hybrid) "out/hybrid" else "out/verilog"),
+    gen         = if (hybrid) new soc.SoC else new AnserCore(),
+    args        = Array("--target-dir", if (hybrid) "out/soc" else "out/verilog"),
     firtoolOpts = Array(
       "-preserve-aggregate=1d-vec",
       "-disable-layers=Verification",
